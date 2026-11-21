@@ -958,6 +958,11 @@ async function groupSel() {
   const ids = selSegs().map(s => s.id); if (ids.length < 2) return toast('Select two or more clips first (⇧-click a range, ⌘-click to add)');
   await guard(async () => { const p = await api('POST', `/api/projects/${P.name}/segments/group`, { ids }); setProject(p); toast(`Grouped: they now select and move together · ⇧⌘G ungroups`); });
 }
+// adjacent pieces of the same clip (a split, or takes cut from one file) become one seamless clip again
+async function mergeSel() {
+  const ids = selSegs().map(s => s.id); if (ids.length < 2) return toast('Select the pieces to join first (⇧-click a range, ⌘-click to add)');
+  await guard(async () => { const p = await api('POST', `/api/projects/${P.name}/segments/merge`, { ids }); setProject(p); select(p.id); toast(`Merged into one clip`); });
+}
 async function ungroupSel() {
   const ids = selSegs().filter(s => s.group).map(s => s.id); if (!ids.length) return toast('Nothing grouped is selected');
   await guard(async () => { setProject(await api('POST', `/api/projects/${P.name}/segments/ungroup`, { ids })); toast('Ungrouped'); });
@@ -1365,9 +1370,10 @@ function renderMultiInspector(el, close) {
   const dur = segs.reduce((a, s) => a + (s.placed ? s.placed.duration : 0), 0) + vos.reduce((a, v) => a + (v.duration || 0), 0);
   const allGrouped = segs.length > 1 && segs.every(s => s.group && s.group === segs[0].group);
   const canUnlink = clips.filter(s => !s.audio_unlinked && s.media && s.media.has_audio), canLink = vos.filter(v => (v.kind || 'voice') === 'clip' && v.from_present);
+  const canMerge = clips.length > 1 && clips.length === segs.length && clips.every(s => s.clip === clips[0].clip);
   const what = [segs.length ? `${segs.length} clip${segs.length > 1 ? 's' : ''}` : '', vos.length ? `${vos.length} sound${vos.length > 1 ? 's' : ''}` : ''].filter(Boolean).join(' + ');
   el.innerHTML = `<h3>${what} ${close}</h3><div class="muted" style="margin:-6px 0 12px">${fmt(dur)} together · ⇧-click a range, ⌘-click to add or take out</div>
-    <div class="actions" style="flex-wrap:wrap;gap:4px 12px">${segs.length > 1 ? `<button class="link" id="mGroup" title="${allGrouped ? '⇧⌘G' : '⌘G'}">${allGrouped ? 'Ungroup' : 'Group'}</button>` : ''}${clips.length ? `<button class="link" id="mMute">${clips.every(s => s.mute) ? 'Unmute' : 'Mute'}</button>` : ''}${canUnlink.length ? `<button class="link" id="mUnlink" title="⌘L">Unlink sound</button>` : ''}${canLink.length ? `<button class="link" id="mLink" title="⌘L">Link sound back</button>` : ''}<span class="spacer"></span><button class="link danger" id="mDelete" title="⌫">Delete all</button></div>` +
+    <div class="actions" style="flex-wrap:wrap;gap:4px 12px">${segs.length > 1 ? `<button class="link" id="mGroup" title="${allGrouped ? '⇧⌘G' : '⌘G'}">${allGrouped ? 'Ungroup' : 'Group'}</button>` : ''}${canMerge ? `<button class="link" id="mMerge" title="⌘J · the pieces become one clip again, seamless (they must be next to each other and continue each other in the file)">Merge into one clip</button>` : ''}${clips.length ? `<button class="link" id="mMute">${clips.every(s => s.mute) ? 'Unmute' : 'Mute'}</button>` : ''}${canUnlink.length ? `<button class="link" id="mUnlink" title="⌘L">Unlink sound</button>` : ''}${canLink.length ? `<button class="link" id="mLink" title="⌘L">Link sound back</button>` : ''}<span class="spacer"></span><button class="link danger" id="mDelete" title="⌫">Delete all</button></div>` +
     (clips.length ? `<div class="sep"></div>` + field('Speed (every clip)', speedControl('mSpeed', clips[0].speed || 1)) + (clips.some(s => s.media && s.media.has_audio) ? field('Voice (every clip)', `<select id="mPolish"><option value="">— leave as is —</option>${polishOptions(null)}</select>`) : '') +
       field('Lens (every clip)', `<select id="mLens"><option value="">— leave as is —</option><option value="same">Same as the first one (k1 ${((clips[0].lens_effective || {}).k1 || 0).toFixed(3)}, k2 ${((clips[0].lens_effective || {}).k2 || 0).toFixed(3)})</option><option value="camera">Each camera's own setting</option><option value="off">No correction</option></select>`) : '') +
     (segs.length ? field('Transition in (every segment)', `<select id="mTrans"><option value="">— leave as is —</option><option value="cut">cut</option><option value="fade">fade</option><option value="dip">dip</option><option value="default">default (${P.style.transition})</option></select>`) : '') +
@@ -1375,6 +1381,7 @@ function renderMultiInspector(el, close) {
   $('#inspClose').onclick = () => select(null);
   const ids = segs.map(s => s.id), cids = clips.map(s => s.id);
   if ($('#mGroup')) $('#mGroup').onclick = () => allGrouped ? ungroupSel() : groupSel();
+  if ($('#mMerge')) $('#mMerge').onclick = mergeSel;
   if ($('#mMute')) $('#mMute').onclick = () => patchSegs(cids, { mute: !clips.every(s => s.mute) });
   if ($('#mUnlink')) $('#mUnlink').onclick = async () => { for (const s of canUnlink) await unlinkSeg(s.id); };
   if ($('#mLink')) $('#mLink').onclick = async () => { for (const v of canLink) await linkVo(v.id); };
@@ -1404,7 +1411,7 @@ function renderStingInspector(el, m, close) {
     field('Starts in the song at', `<div class="inline"><input type="text" id="stStart" value="${fmt(st0, 2)}"><span class="muted">of ${fmt(fd)}${fd && !m.loop && st0 + len > fd + 0.05 ? ' · <b>the song runs out before the clips do</b>' : ''}</span></div>`) +
     `<div class="inline">${field('From', `<select id="stFrom">${segOpt(m.from)}</select>`)}${field('Through', `<select id="stTo">${segOpt(m.to)}</select>`)}</div>` +
     field('Volume', `<input type="range" id="stVol" min="0" max="1.5" step="0.05" value="${m.volume}">`) +
-    `<div class="inline">${field('Fade in (s)', `<input type="number" id="stFi" step="0.1" min="0" value="${m.fade_in}">`)}${field('Fade out (s)', `<input type="number" id="stFo" step="0.1" min="0" value="${m.fade_out}">`)}</div>` +
+    `<div class="inline">${field('Fade in (s)', `<input type="number" id="stFi" step="0.1" min="0" value="${m.fade_in_auto ? '' : m.fade_in}" placeholder="auto · ${m.fade_in}" title="Empty = automatic: ${m.fade_in} s here (none where another cue ends right before this one). A number forces it.">`)}${field('Fade out (s)', `<input type="number" id="stFo" step="0.1" min="0" value="${m.fade_out_auto ? '' : m.fade_out}" placeholder="auto · ${m.fade_out}" title="Empty = automatic: ${m.fade_out} s here (none where another cue starts right after this one). A number forces it.">`)}</div>` +
     `<div class="check"><input type="checkbox" id="stDuck" ${m.duck !== false ? 'checked' : ''}><label for="stDuck">Lower it while people talk</label></div>` +
     `<div class="check"><input type="checkbox" id="stLoop" ${m.loop ? 'checked' : ''}><label for="stLoop">Repeat the song if the clips run longer than it</label></div>` +
     `<div class="field"><label>Credit shown in a corner when the music starts (license / attribution)</label><textarea id="stCredit" rows="3" placeholder="Music: Song by Artist&#10;CC BY 3.0 — link">${esc(m.credit || '')}</textarea></div>` +
@@ -1415,7 +1422,7 @@ function renderStingInspector(el, m, close) {
   $('#stFrom').onchange = e => patch({ from: e.target.value }); $('#stTo').onchange = e => patch({ to: e.target.value });
   $('#stStart').onchange = e => patch({ start: e.target.value }); $('#stStart').onkeydown = e => { if (e.key === 'Enter') e.target.blur(); };
   $('#stVol').onchange = e => patch({ volume: +e.target.value });
-  $('#stFi').onchange = e => patch({ fade_in: +e.target.value }); $('#stFo').onchange = e => patch({ fade_out: +e.target.value });
+  $('#stFi').onchange = e => patch({ fade_in: e.target.value === '' ? null : +e.target.value }); $('#stFo').onchange = e => patch({ fade_out: e.target.value === '' ? null : +e.target.value });
   $('#stDuck').onchange = e => patch({ duck: e.target.checked }); $('#stLoop').onchange = e => patch({ loop: e.target.checked });
   $('#stCredit').onchange = e => patch({ credit: e.target.value });
   $$('#stPos button').forEach(b => b.onclick = () => patch({ credit_pos: b.dataset.v }));
@@ -1501,7 +1508,6 @@ async function addMusic(file, cont = false, extra = {}) {
   const tgt = musicTarget(); if (!tgt && !extra.whole) return toast('Select a clip or mark a range first');
   await guard(async () => {
     const body = { file, continue: !!cont, ...(extra.whole ? { whole: true } : tgt.body), ...extra };
-    if (cont) { body.fade_in = body.fade_in ?? 1.5; body.fade_out = body.fade_out ?? 2; }
     const p = await api('POST', `/api/projects/${P.name}/stings`, body);
     setProject(p); selSting = p.new_id; sel = null; clearMarks(); renderTimeline(); renderInspector();
     const m = (p.stings || []).find(x => x.id === p.new_id); if (m && m.at != null) seek(m.at, true);
@@ -1527,7 +1533,7 @@ async function musicSheet() {
       <div class="check" id="ms_contRow" style="margin-top:8px"><input type="checkbox" id="ms_cont"><label for="ms_cont">Pick up where this song last stopped</label></div>
     </div>
     ${field('Over', `<select id="ms_where">${wheres.map(([v, l], i) => `<option value="${v}" ${i === 0 ? 'selected' : ''}>${l}</option>`).join('')}</select>`)}
-    <div class="inline">${field('Fade in (s)', '<input type="number" id="ms_fi" step="0.1" min="0" value="1">')}${field('Fade out (s)', '<input type="number" id="ms_fo" step="0.1" min="0" value="2">')}${field('Volume', '<input type="number" id="ms_vol" step="0.05" min="0" max="1.5" value="0.7">')}</div>
+    <div class="inline">${field('Fade in (s)', '<input type="number" id="ms_fi" step="0.1" min="0" value="" placeholder="auto" title="Empty = automatic (none where it meets another cue)">')}${field('Fade out (s)', '<input type="number" id="ms_fo" step="0.1" min="0" value="" placeholder="auto" title="Empty = automatic (none where it meets another cue)">')}${field('Volume', '<input type="number" id="ms_vol" step="0.05" min="0" max="1.5" value="0.7">')}</div>
     <div class="check"><input type="checkbox" id="ms_loop"><label for="ms_loop">Repeat the song if the clips run longer than it</label></div>
     ${field('Credit shown in a corner when it starts (license / attribution, optional)', '<textarea id="ms_credit" rows="2" placeholder="Music: Song by Artist&#10;CC BY 3.0 — link"></textarea>')}
     <div class="foot"><button class="pill" data-close>Cancel</button><button class="pill primary" id="s_ok">Add music</button></div>`);
@@ -1573,7 +1579,8 @@ async function musicSheet() {
   };
   $('#s_ok').onclick = async () => {
     if (!MS.song) return toast('Pick a song first', true);
-    const where = $('#ms_where').value, body = { fade_in: +$('#ms_fi').value, fade_out: +$('#ms_fo').value, volume: +$('#ms_vol').value, loop: $('#ms_loop').checked, credit: $('#ms_credit').value };
+    const where = $('#ms_where').value, body = { volume: +$('#ms_vol').value, loop: $('#ms_loop').checked, credit: $('#ms_credit').value };
+    if ($('#ms_fi').value !== '') body.fade_in = +$('#ms_fi').value; if ($('#ms_fo').value !== '') body.fade_out = +$('#ms_fo').value;
     if (!$('#ms_cont').checked) body.start = MS.start;
     const cont = $('#ms_cont').checked, file = MS.song.file;
     stopAudio(); closeSheet();
@@ -2343,7 +2350,7 @@ async function newProjectSheet() {
 }
 $('#helpBtn').onclick = showHelp;
 function showHelp() {
-  const rows = [['space', 'play / pause'], ['I / O', 'mark in / out at the playhead'], ['X', 'mark the whole clip under the playhead'], ['⌫', 'cut out the marked part (no marks: delete the selected segment)'], ['K', 'keep only the marked part of the clip(s)'], ['S', 'split at the playhead (also C, ⌘K)'], ['Q / W', 'trim the clip\'s start / end to the playhead'], ['T', 'cut to a title card here'], ['← →', 'step one frame (⇧ for a second)'], ['↑ ↓', 'select previous / next segment (⇧ extends the selection)'], ['⇧-click / ⌘-click', 'select a range of clips / add or take out one (groups come along)'], ['⌘A', 'select every clip'], ['⌘G / ⇧⌘G', 'group the selected clips so they select and move together / ungroup'], ['⌘L', 'unlink a clip\'s sound from its picture (it gets its own block on A2) / link it back'], ['[ ]', 'move the selected segment(s)'], ['R', 'record (Space during a recording drops a marker)'], ['M', 'add / remove a marker at the playhead'], [', .', 'jump to the previous / next marker'], ['⌘V', 'paste a picture over the video at the playhead'], ['⌘Z / ⇧⌘Z', 'undo / redo'], ['⌘+ ⌘− ⌘0', 'zoom the timeline / fit'], ['esc', 'clear the marks / deselect / close'], ['F', 'fullscreen player'], ['⌘⏎', 'render preview'], ['⇧⌘⏎', 'export'], ['⌘N', 'new vlog']];
+  const rows = [['space', 'play / pause'], ['I / O', 'mark in / out at the playhead'], ['X', 'mark the whole clip under the playhead'], ['⌫', 'cut out the marked part (no marks: delete the selected segment)'], ['K', 'keep only the marked part of the clip(s)'], ['S', 'split at the playhead (also C, ⌘K)'], ['Q / W', 'trim the clip\'s start / end to the playhead'], ['T', 'cut to a title card here'], ['← →', 'step one frame (⇧ for a second)'], ['↑ ↓', 'select previous / next segment (⇧ extends the selection)'], ['⇧-click / ⌘-click', 'select a range of clips / add or take out one (groups come along)'], ['⌘A', 'select every clip'], ['⌘G / ⇧⌘G', 'group the selected clips so they select and move together / ungroup'], ['⌘J', 'merge the selected pieces of a clip back into one seamless clip'], ['⌘L', 'unlink a clip\'s sound from its picture (it gets its own block on A2) / link it back'], ['[ ]', 'move the selected segment(s)'], ['R', 'record (Space during a recording drops a marker)'], ['M', 'add / remove a marker at the playhead'], [', .', 'jump to the previous / next marker'], ['⌘V', 'paste a picture over the video at the playhead'], ['⌘Z / ⇧⌘Z', 'undo / redo'], ['⌘+ ⌘− ⌘0', 'zoom the timeline / fit'], ['esc', 'clear the marks / deselect / close'], ['F', 'fullscreen player'], ['⌘⏎', 'render preview'], ['⇧⌘⏎', 'export'], ['⌘N', 'new vlog']];
   sheet(`<h2>Keyboard</h2><div class="kbd-grid">${rows.map(([k, d]) => `<kbd>${k}</kbd><span>${d}</span>`).join('')}</div><p class="muted" style="margin-top:14px">Click the ruler to jump there (the faint red line shows where a click lands); drag the red playhead, or drag on the ruler while paused, to scrub — while playing, the playhead only moves when you let go. Shift-drag the ruler to mark a range and drag its edges to adjust it. Double-click a clip to re-trim it against the whole source. Pictures over the video sit on the pink lane above the clips: drag them to move, drag their ends to change how long they show, and drag them on the video to place them (corners resize). Drag the blue handles on a selected clip to trim, drag blocks to reorder. Music lives on the orange lane, anchored to the clips: splitting a clip keeps the song playing over both halves; select the music and use <b>✂ Split at playhead</b> to make pieces you can fade or delete on their own. <b>Log / Linear</b> switches how wide clips are drawn; ⌘-scroll zooms.</p><div class="foot"><button class="pill" data-close>Close</button></div>`);
 }
 
@@ -2693,6 +2700,7 @@ document.addEventListener('keydown', e => {
   if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); ctxActions.split(); return; }   // Premiere's "add edit"
   if (mod && e.key.toLowerCase() === 'a') { e.preventDefault(); selectAll(); return; }
   if (mod && e.key.toLowerCase() === 'g') { e.preventDefault(); e.shiftKey ? ungroupSel() : groupSel(); return; }
+  if (mod && e.key.toLowerCase() === 'j') { e.preventDefault(); mergeSel(); return; }
   if (mod && e.key.toLowerCase() === 'l') { e.preventDefault(); toggleLinkSel(); return; }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   const s = seg(); const fr = 1 / ((P.layout && P.layout.fps) || 30);

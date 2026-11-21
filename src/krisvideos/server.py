@@ -420,8 +420,10 @@ def create_app(cfg: Config) -> FastAPI:
         for m in p.stings:
             f = p.resolve(m.file)
             span = render.sting_span(layout, m) if layout else None
+            fades = render.sting_fades(p, layout, m) if layout else (m.fade_in or 0.0, m.fade_out or 0.0)
             md = m.to_dict() | {"id": m.id, "from": m.from_id, "to": m.to_id, "start": m.start, "volume": m.volume,
-                                "fade_in": m.fade_in, "fade_out": m.fade_out, "duck": m.duck, "loop": m.loop,
+                                "fade_in": fades[0], "fade_out": fades[1], "fade_in_auto": m.fade_in is None, "fade_out_auto": m.fade_out is None,
+                                "duck": m.duck, "loop": m.loop,
                                 "credit": m.credit, "credit_pos": m.credit_pos, "credit_for": m.credit_for, "missing": not f.exists(),
                                 "url": media_url(p, m.file) if f.exists() and not Path(m.file).is_absolute() else None,
                                 "at": span[0] if span else None, "end": span[1] if span else None}
@@ -925,6 +927,17 @@ def create_app(cfg: Config) -> FastAPI:
         edits.ungroup(p, list(body.get("ids") or []))
         commit(p)
         return project_json(p)
+
+    @app.post("/api/projects/{name}/segments/merge")
+    def merge_segments(name: str, body: dict):
+        """Join adjacent pieces of the same clip back into one seamless clip; returns the project and the clip's id."""
+        p = load(name)
+        try:
+            s = edits.merge_segments(p, list(body.get("ids") or []))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        commit(p)
+        return project_json(p) | {"id": s.id}
 
     @app.post("/api/projects/{name}/segments/{sid}/unlink")
     def unlink_audio(name: str, sid: str):
@@ -1484,9 +1497,11 @@ def create_app(cfg: Config) -> FastAPI:
             m.to_id = str(body["to"] or m.from_id)
         if "start" in body:
             m.start = max(0.0, parse_time(body["start"]))
-        for k in ("volume", "fade_in", "fade_out"):
+        if "volume" in body:
+            m.volume = max(0.0, float(body["volume"]))
+        for k in ("fade_in", "fade_out"):        # a number forces the fade; null / "" / "auto" hands it back to the automatic rule
             if k in body:
-                setattr(m, k, max(0.0, float(body[k])))
+                setattr(m, k, None if body[k] in (None, "", "auto") else max(0.0, float(body[k])))
         if "duck" in body:
             m.duck = bool(body["duck"])
         if "loop" in body:

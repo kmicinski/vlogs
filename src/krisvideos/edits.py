@@ -9,7 +9,7 @@ from copy import deepcopy
 
 from . import render
 from .probe import probe
-from .project import Pip, Project, Segment, Sting, Voiceover
+from .project import Overlay, Pip, Project, Segment, Sting, Voiceover
 
 MIN_PIECE = 0.1     # leftovers shorter than this (seconds) are dropped instead of kept as slivers
 MIN_TITLE = 0.3     # a title card shortened below this is removed
@@ -388,9 +388,9 @@ def split_sting(p: Project, m: Sting, t: float, file_duration: float | None = No
     if m.loop and file_duration and file_duration > 0:
         start2 = start2 % file_duration
     m2 = p.add_sting(m.file, right_first.seg.id, last.seg.id, start=round(start2, 3), volume=m.volume,
-                     fade_in=0.0, fade_out=m.fade_out, duck=m.duck, loop=m.loop, note=m.note)
+                     fade_in=None, fade_out=m.fade_out, duck=m.duck, loop=m.loop, note=m.note)
     m.from_id, m.to_id = first.seg.id, left_last.seg.id
-    m.fade_out = 0.0
+    m.fade_out = None        # automatic: none while the pieces touch, the usual fade again if one is moved away
     # keep the cues in timeline order
     order = {pl.seg.id: pl.index for pl in layout.placed}
     p.stings.sort(key=lambda x: order.get(x.from_id, 10 ** 6))
@@ -593,6 +593,58 @@ def group(p: Project, ids: list[str]) -> str:
     for s in segs:
         s.group = tag
     return tag
+
+
+def merge_segments(p: Project, ids: list[str]) -> Segment:
+    """Join adjacent pieces of the same clip back into one seamless clip (the pieces of a split, or takes cut
+    from one recording): consecutive clip segments with the same file and speed where each piece starts in
+    the file where the previous one ended. The first piece keeps its id; the others' captions and overlays
+    move onto it on their frames, markers are united, and music cues or unlinked sound anchored to a dropped
+    piece follow the merged clip. Raises ValueError with the reason when they cannot be joined."""
+    want = set(ids)
+    run = [s for s in p.timeline if s.id in want]
+    if len(run) < 2:
+        raise ValueError("select two or more pieces of the same clip")
+    idx = [p.index_of(s.id) for s in run]
+    if idx != list(range(idx[0], idx[0] + len(run))):
+        raise ValueError("the pieces must be next to each other on the timeline")
+    first = run[0]
+    if first.kind != "clip":
+        raise ValueError(f"{first.id} is a title card")
+    for s in run[1:]:
+        if s.kind != "clip":
+            raise ValueError(f"{s.id} is a title card")
+        if s.src != first.src:
+            raise ValueError(f"{s.id} comes from a different file than {first.id}")
+        if abs((s.speed or 1.0) - (first.speed or 1.0)) > 1e-6:
+            raise ValueError(f"{s.id} runs at {s.speed:g}× and {first.id} at {first.speed:g}×: set them the same first")
+        if first.out is None:
+            raise ValueError(f"{first.id} already runs to the end of the file")
+        gap = s.in_ - first.out
+        if abs(gap) > 0.02:
+            what = f"{abs(gap):.1f} s of the file {'was cut out between' if gap > 0 else 'is in both of'} them"
+            raise ValueError(f"{s.id} does not continue {first.id}: {what}")
+        off = (first.out - first.in_) / (first.speed or 1.0)        # output seconds of the merged clip so far
+        if s.caption:                                             # a caption covered its whole piece: keep it over that part
+            first.overlays.append(Overlay(text=s.caption, at=round(off, 3),
+                                          duration=round(((s.out if s.out is not None else first.out) - s.in_) / (s.speed or 1.0), 3)))
+        for o in s.overlays:
+            o2 = deepcopy(o)
+            o2.at = round(o.at + off, 3)
+            first.overlays.append(o2)
+        first.markers = sorted(set(first.markers) | set(s.markers))
+        first.out = s.out
+        for m in p.stings:                                        # music hung on the dropped piece plays over the merged clip
+            if m.from_id == s.id:
+                m.from_id = first.id
+            if m.to_id == s.id:
+                m.to_id = first.id
+        for v in p.voiceovers:
+            if v.from_seg == s.id:
+                v.from_seg = first.id
+    gone = {s.id for s in run[1:]}
+    p.timeline = [s for s in p.timeline if s.id not in gone]
+    return first
 
 
 def ungroup(p: Project, ids: list[str]) -> None:

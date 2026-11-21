@@ -259,10 +259,10 @@ images:                                 # pictures over the video; box = centre 
 - {image: assets/dog.jpg, at: 0:20, for: 3}                              # full screen
 - {image: assets/map.png, at: 0:31, for: 4, box: {x: 0.78, y: 0.24, w: 0.32}}   # small, top right
 stings:                                 # music, anchored to segments (splits with them; follows them when the edit changes)
-- {file: audio/sting.mp3, from: s1, to: s3, start: 0:06.5, volume: 0.7, fade_in: 0.6, fade_out: 1.0}
-- {file: audio/city-lights.mp3, from: s5, to: s9, start: 0:12, loop: true, fade_out: 0,
+- {file: audio/sting.mp3, from: s1, to: s3, start: 0:06.5, volume: 0.7}      # fades are automatic unless given
+- {file: audio/city-lights.mp3, from: s5, to: s9, start: 0:12, loop: true,
    credit: "Music: city lights by Snoozy Beats\nCC BY 3.0", credit_pos: tr, credit_for: 6}
-- {file: audio/city-lights.mp3, from: s10, to: s12, start: 1:02, fade_in: 0}   # …continued after a split
+- {file: audio/city-lights.mp3, from: s10, to: s12, start: 1:02, fade_out: 2.5}   # …continued right after: no fade at the join, a long one at the end
 ```
 
 ## CLI

@@ -428,6 +428,11 @@ def cmd_group(cfg, a):
     p = _project(cfg, a.project)
     ids = [_seg(p, x).id for x in a.segs]
     try:
+        if a.cmd == "merge":        # vlog merge PROJ s3 s4: the pieces become one clip again
+            s = edits.merge_segments(p, ids)
+            p.save()
+            print(f"merged into {s.id} ({fmt_time(s.in_)} - {fmt_time(s.out)})")
+            return
         tag = edits.ungroup(p, ids) if a.cmd == "ungroup" else edits.group(p, ids)
     except ValueError as e:
         sys.exit(str(e))
@@ -832,7 +837,7 @@ def main(argv=None):
     s = sub.add_parser("trim"); s.add_argument("project"); s.add_argument("seg"); s.add_argument("--in", dest="in_"); s.add_argument("--out"); s.set_defaults(fn=cmd_trim)
     s = sub.add_parser("set"); s.add_argument("project"); s.add_argument("seg"); s.add_argument("pairs", nargs="+"); s.add_argument("--force", action="store_true", help="polish=on even on a take from a good mic"); s.set_defaults(fn=cmd_set)
     s = sub.add_parser("rm"); s.add_argument("project"); s.add_argument("seg"); s.set_defaults(fn=cmd_rm)
-    for nm in ("group", "ungroup"):
+    for nm in ("group", "ungroup", "merge"):
         s = sub.add_parser(nm, help="segments the GUI selects, moves and deletes together"); s.add_argument("project"); s.add_argument("segs", nargs="+"); s.set_defaults(fn=cmd_group)
     s = sub.add_parser("unlink", help="a clip's sound becomes its own audio layer (the clip goes silent)"); s.add_argument("project"); s.add_argument("item", help="segment id"); s.set_defaults(fn=cmd_link)
     s = sub.add_parser("link", help="put an unlinked sound back on its clip"); s.add_argument("project"); s.add_argument("item", help="audio layer id (v2)"); s.set_defaults(fn=cmd_link)

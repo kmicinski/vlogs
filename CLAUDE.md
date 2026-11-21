@@ -24,7 +24,11 @@ card with kicker "Daily Vlogs". The masthead lives in config (`masthead_image`) 
 `<project>/assets/`. A camera take recorded with the playhead at a segment's start is inserted in
 front of that segment (so recording at 0:00 puts Kris before the masthead); otherwise it appends.
 `project.stings` are the music: cues anchored to segment ids (`from`/`to`, `start` offset into the
-file, fade in/out, `loop`, `credit` text + `credit_pos`/`credit_for`); `render.sting_span` maps them
+file, `fade_in`/`fade_out` — None = automatic (2026-11-20): `render.sting_fades` gives `STING_FADE_IN` 0.6 /
+`STING_FADE_OUT` 1.0 except none at an end where another cue starts or stops within 0.05 s, so cues stacked back to
+back and the pieces of a split join without a dip; a number forces it; the JSON carries the effective numbers plus
+`fade_in_auto`/`fade_out_auto`, PATCH with null/"" returns to automatic, the inspector's fields show "auto · n" when
+empty; `addMusic` no longer forces 1.5/2 s fades on a continuation — `loop`, `credit` text + `credit_pos`/`credit_for`); `render.sting_span` maps them
 to timeline times; they are mixed before the (legacy, looping) music bus and never duck clips.
 `edits.split_segment`/`cut_range` keep a cue over both pieces of a split clip; `edits.split_sting`
 splits a cue at a timeline time into two seamless pieces (splitting the clip there), `continue_sting`

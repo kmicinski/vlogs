@@ -162,6 +162,28 @@ def sting_span(layout: Layout, m) -> tuple[float, float] | None:
     return a.start, b.end
 
 
+def sting_fades(p: Project, layout: Layout, m) -> tuple[float, float]:
+    """A cue's (fade_in, fade_out) in seconds: the numbers it was given, or — left automatic — the usual fades,
+    except none at an end where another cue starts or stops (two songs back to back, or the pieces of a split
+    cue, join without the dip of a fade-out into a fade-in). A forced number always wins."""
+    from .project import STING_FADE_IN, STING_FADE_OUT
+    span = sting_span(layout, m)
+    fi, fo = m.fade_in, m.fade_out
+    if span is not None and (fi is None or fo is None):
+        a, b = span
+        for o in p.stings:
+            if o is m:
+                continue
+            so = sting_span(layout, o)
+            if so is None:
+                continue
+            if fi is None and abs(so[1] - a) < 0.05:
+                fi = 0.0
+            if fo is None and abs(so[0] - b) < 0.05:
+                fo = 0.0
+    return (STING_FADE_IN if fi is None else fi), (STING_FADE_OUT if fo is None else fo)
+
+
 def credit_spans(p: Project, layout: Layout) -> list[tuple[str, float, float, str]]:
     """(text, start, seconds, corner) for every music credit: each cue with a `credit` shows it when
     it comes in; the looping background music shows its credit at the start of the vlog."""
@@ -850,7 +872,8 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
                 seek = ["-ss", f"{m.start:.3f}"] if m.start > 0 else []
                 loop = ["-stream_loop", "-1"] if m.loop else []
                 km = add_input(loop + seek + ["-t", f"{length:.3f}", "-i", str(p.resolve(m.file))])
-                fi, fo = min(m.fade_in, length / 2), min(m.fade_out, length / 2)
+                fi, fo = sting_fades(p, full, m)
+                fi, fo = min(fi, length / 2), min(fo, length / 2)
                 chain = [AUDIO_FMT, "asetpts=PTS-STARTPTS", f"atrim=duration={length:.3f}", f"apad=whole_dur={length:.3f}",
                          f"volume={m.volume}"]
                 if fi > 0:
