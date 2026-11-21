@@ -191,14 +191,17 @@ the pattern).
 last one you clicked, ⌘-click adds one or takes it out again (⌘A selects all). The inspector then
 acts on all of them: mute, speed, voice, transition, move, delete. ⌘G **groups** the selection so
 those clips select, drag and delete together from then on (a coloured bar marks them; ⇧⌘G
-ungroups). ⌘L **unlinks** a clip's sound from its picture: the clip goes quiet and its sound
+ungroups). ⌘J **merges** the selected pieces back into one seamless clip when they are next to
+each other and continue each other in the file (the pieces of a split, or takes cut from one
+recording); captions, overlays and markers stay on their frames and music or unlinked sound hung
+on a dropped piece follows the merged clip. ⌘L **unlinks** a clip's sound from its picture: the clip goes quiet and its sound
 becomes a block on the **A2** track that you can drag in time, trim, speed up or delete on its own
 (⌘L on that block, or *Link back* in its inspector, puts it back on the clip). Overlapping sounds
 stack in rows.
 
 Keyboard: `space` play · `I`/`O` mark in/out · `X` mark clip · `⌫` cut out marked part ·
 `K` keep only marked part · `M` marker · `,`/`.` previous/next marker · `Q`/`W` trim start/end to playhead · `T` title here · `S` split ·
-`R` record · `⌫` delete · `↑↓` select (⇧ extends) · ⇧/⌘-click select a range / toggle · `⌘A` all · `⌘G`/`⇧⌘G` group/ungroup ·
+`R` record · `⌫` delete · `↑↓` select (⇧ extends) · ⇧/⌘-click select a range / toggle · `⌘A` all · `⌘G`/`⇧⌘G` group/ungroup · `⌘J` merge ·
 `⌘L` unlink/link a clip's sound · `[` `]` reorder · `←→` frame step · `⌘Z` undo ·
 `⌘+/−/0` zoom · `F` fullscreen · `?` help · `⌘⏎` render preview · `⇧⌘⏎` export.
 
@@ -273,7 +276,7 @@ vlog title PROJ "Lunch" [--sub ..] [--kicker ..] [--image f.png] [--dur 2] [--at
 vlog masthead PROJ [--at INDEX]            insert the configured masthead image card
 vlog title-at PROJ 0:32 "Lunch"            split at 0:32 on the output timeline, insert card
 vlog image PROJ pic.jpg --at 0:20 [--for 3] [--size full|large|half|small] [--pos tl|t|tr|l|c|r|bl|b|br]
-vlog cut PROJ 0:12 0:15                    cut out that stretch of the output timeline (closes the gap)
+vlog cut PROJ 0:12 0:15                    cut out that stretch of the output timeline (closes the gap)   # the narration / unlinked sound under the range is cut with it
 vlog keep PROJ 0:12 0:15                   trim the clip(s) there so only that stretch remains
 vlog caption PROJ s3 "coffee first" [--at 2 --dur 3]
 vlog trim PROJ s3 --in 0:03 --out 0:14     vlog set PROJ s3 speed=1.5 mute=true transition=fade   (speed: any number, e.g. 60)
@@ -282,6 +285,7 @@ vlog set PROJ s3 lens=-0.12,0.02           # straighten a wide-angle webcam (or 
 vlog config lenses='[{match: Anker, k1: -0.12, k2: 0.02}]'   # the per-camera table (match = substring/regex of the camera name)
 vlog calibrate "Anker PowerConf" board1.jpg board2.jpg ...   # measure k1/k2 from photos of the checkerboard and save them for that camera
 vlog group PROJ s3 s4 s5 · vlog ungroup PROJ s3   # clips that select, move and delete together in the GUI
+vlog merge PROJ s3 s4                          # adjacent pieces of one clip become one seamless clip again
 vlog unlink PROJ s3 · vlog link PROJ v2       # a clip's sound as its own A2 block (and back)
 vlog rm PROJ s3 · vlog move PROJ s3 0 · vlog music PROJ file.mp3 [--volume 0.2]
 vlog pip PROJ s3 [cam.mp4] [--layout corner|corner-large|stacked|hidden] [--pos br] [--shape round|rect|circle] [--speed 4] [--in 0:05] [--swap] [--rm]

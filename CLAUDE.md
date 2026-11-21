@@ -98,7 +98,13 @@ camera is the main clip); "put me on top" → `stacked`; "just the screen" → `
 
 Timeline edits in output time live in `edits.py` (`split_segment`, `insert_index_at`, `title_at`,
 `cut_range`, `keep_range`, `set_in`): they keep overlays on their frames and move voiceovers with
-their pictures. Server: `POST /split` `/cut` `/keep`; `POST /segments` takes `in`/`out` and
+their pictures. Since 2026-11-20 a cut takes the sound with it: `_cut_voiceovers(p, a, b)` (called by `cut_range`
+with the span actually removed, and by `keep_range` for each of its spans, later span first — all on the old
+timeline, then `_remap_voiceovers` closes the gap) shortens a narration or unlinked-sound layer that runs into the
+range, drops the head of one that starts inside it (it then starts where the range started), splits one that spans
+it into two pieces with the middle gone (fresh v-id, `_layer_end` probes the file when there is no out point),
+and removes one that lies inside; `_music_follows_cut` re-anchors a cue to the first/last surviving segment of its
+span and drops a cue whose span is gone. Scratchpad test `test_cut_sound.py`. Server: `POST /split` `/cut` `/keep`; `POST /segments` takes `in`/`out` and
 `at_time` (insert at a timeline time, splitting there) and returns `new_id`. Imports take
 `add: false` (Immich jobs report `added`) so the GUI can open the clips in the trimmer instead.
 

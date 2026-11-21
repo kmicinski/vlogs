@@ -8,6 +8,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 from . import render
+from .probe import probe
 from .project import Pip, Project, Segment, Sting, Voiceover
 
 MIN_PIECE = 0.1     # leftovers shorter than this (seconds) are dropped instead of kept as slivers
@@ -61,6 +62,85 @@ def set_in(seg: Segment, new_in: float) -> None:
         for o in seg.overlays:
             o.at = round(o.at - delta, 3)
     seg.in_ = new_in
+
+
+def _new_vo_id(p: Project) -> str:
+    ids = {x.id for x in p.voiceovers}
+    n = len(p.voiceovers) + 1
+    while f"v{n}" in ids:
+        n += 1
+    return f"v{n}"
+
+
+def _layer_end(p: Project, v: Voiceover) -> float | None:
+    """Where an audio layer ends on the timeline (None when its file cannot be read and it has no out point)."""
+    end_src = v.src_out
+    if end_src is None:
+        try:
+            end_src = probe(p.resolve(v.file), p.cache_dir).duration
+        except Exception:
+            return None
+    return v.at + max(0.0, end_src - v.src_in) / max(0.05, v.speed)
+
+
+def _cut_voiceovers(p: Project, a: float, b: float) -> None:
+    """Cut the sound out of the audio layers (narration, a clip's unlinked sound) under output-timeline
+    [a, b), like the pictures: a layer inside the range goes, one that runs into it is shortened, one that
+    starts inside it loses its head (and starts where the range started), one that spans it becomes two
+    pieces with the middle gone. Times stay on the *old* timeline: `_remap_voiceovers` closes the gap after."""
+    out: list[Voiceover] = []
+    for v in list(p.voiceovers):
+        v_end = _layer_end(p, v)
+        lo, hi = max(a, v.at), min(b, v_end if v_end is not None else v.at)
+        if v_end is None or hi - lo <= 1e-6:
+            out.append(v)
+            continue
+        head, tail = lo - v.at, v_end - hi
+        src_a = round(v.src_in + head * v.speed, 3)        # the moment of the file playing at `a`
+        src_b = round(v.src_in + (hi - v.at) * v.speed, 3)  # … and at `b`
+        if head >= MIN_PIECE and tail >= MIN_PIECE:
+            v2 = Voiceover(file=v.file, at=round(lo, 3), volume=v.volume, duck_clips=v.duck_clips, polish=v.polish, kind=v.kind,
+                           src_in=src_b, src_out=v.src_out, speed=v.speed, channel=v.channel, mic=v.mic, from_seg=v.from_seg,
+                           id="", note=v.note)
+            v.src_out = src_a
+            out += [v, v2]
+        elif head >= MIN_PIECE:
+            v.src_out = src_a
+            out.append(v)
+        elif tail >= MIN_PIECE:
+            v.src_in, v.at = src_b, round(lo, 3)
+            out.append(v)
+        # neither: the whole layer was inside the range
+    p.voiceovers = out
+    for v in p.voiceovers:
+        if not v.id:
+            v.id = _new_vo_id(p)
+    p.voiceovers.sort(key=lambda x: x.at)
+
+
+def _music_follows_cut(p: Project, old_ids: list[str]) -> None:
+    """After segments were removed, a music cue re-anchors to what is left of its span (first and last
+    surviving segment); a cue whose whole span is gone goes with it."""
+    alive = [s.id for s in p.timeline]
+    keep = []
+    for m in p.stings:
+        ids = (m.from_id, m.to_id or m.from_id)
+        if all(i in alive for i in ids):
+            keep.append(m)
+            continue
+        try:
+            i0, i1 = sorted(old_ids.index(i) for i in ids if i in old_ids)
+        except ValueError:                        # anchored to ids this function never saw: leave it alone
+            keep.append(m)
+            continue
+        span = [i for i in old_ids[i0:i1 + 1] if i in alive]
+        if m.to_id in alive and m.to_id not in span:      # the tail piece of a split (new id) already took the end
+            span.append(m.to_id)
+        if not span:
+            continue
+        m.from_id, m.to_id = span[0], span[-1]
+        keep.append(m)
+    p.stings = keep
 
 
 def _remap_voiceovers(p: Project, spans: list[tuple[float, float]]) -> None:
@@ -413,13 +493,15 @@ def title_at(p: Project, t: float, text: str, subtitle: str = "", duration: floa
 
 def cut_range(p: Project, a: float, b: float) -> float:
     """Ripple delete: remove output-timeline [a, b) and close the gap. Clips are trimmed (or split
-    when the range is inside one), title cards shortened or removed, narration after the cut moves
-    up with its pictures. Returns the seconds removed (0 when there was nothing to remove)."""
+    when the range is inside one), title cards shortened or removed, the audio layers under the range
+    are cut the same way (`_cut_voiceovers`), music cues re-anchor to what is left of their span, and
+    everything after the cut moves up. Returns the seconds removed (0 when there was nothing to remove)."""
     a, b = sorted((max(0.0, float(a)), max(0.0, float(b))))
     layout = render.compute_layout(p)
     if b - a < 0.02 or not layout.placed or a >= layout.total:
         return 0.0
     b = min(b, layout.total)
+    old_ids = [pl.seg.id for pl in layout.placed]
     new: list[Segment] = []
     for pl in layout.placed:
         s = pl.seg
@@ -459,8 +541,11 @@ def cut_range(p: Project, a: float, b: float) -> float:
         # neither: the whole segment was inside the range
     p.timeline = new
     _fresh_ids(p)
+    _music_follows_cut(p, old_ids)
     removed = max(0.0, layout.total - render.compute_layout(p).total)
-    _remap_voiceovers(p, [(a, a + removed)] if abs(removed - (b - a)) > 0.01 else [(a, b)])
+    span = (a, a + removed) if abs(removed - (b - a)) > 0.01 else (a, b)
+    _cut_voiceovers(p, *span)
+    _remap_voiceovers(p, [span])
     return removed
 
 
@@ -490,6 +575,8 @@ def keep_range(p: Project, a: float, b: float) -> tuple[float, float]:
         head = off_a
     if not spans:
         return 0.0, a
+    for x, y in reversed(spans):          # the later span first: both are on the old timeline
+        _cut_voiceovers(p, x, y)
     _remap_voiceovers(p, spans)
     return sum(y - x for x, y in spans), a - head
 
