@@ -288,7 +288,10 @@ with `tpad=stop=nf`; the sound read along with the picture gets `atrim=start=bac
 rounds to no frame. (2) ffmpeg 7.1's `adelay` stamps the silence it inserts with garbage pts when its input was seeked
 (`-ss`: an unlinked AAC take, a polished cache read from its in point), so the layer played at 0: every delay goes
 through `_delay(seconds)` = `adelay=…:all=1,asetpts=N/SR/TB`. Kind-clip layers also end at their out point
-(`atrim=duration`). Scratchpad tests: `test_vfr.py` (frame gaps / short footage, serial = parallel), `test_layers.py`
+(`atrim=duration`). (3, 2026-11-20) `sidechaincompress` closes its output the moment its main input ends and throws
+away whatever of that input is still queued (1-2 s, varying with thread timing): a single-pass export with narration had
+28-29 s of sound under a 30 s picture (the parallel export's audio-only pass happened not to). Every ducking site goes
+through `_duck(key, compressor, total)` = `apad` on the main input, the compressor, `atrim=duration=total`. Scratchpad tests: `test_vfr.py` (frame gaps / short footage, serial = parallel), `test_layers.py`
 (layer placement, raw and polished).
 
 HDR export (2026-11-20; Kris: iPhone clips "look like shit" after export — measured: the SDR export's tone-map equals

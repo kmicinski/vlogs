@@ -393,6 +393,14 @@ def voice_jobs(p: Project, infos=None) -> list[tuple[Path, Path, str, float]]:
     return out
 
 
+def _duck(key: str, compressor: str, total: float) -> str:
+    """`sidechaincompress` fed by `[key]`, written so the sound it ducks keeps its last second: the filter closes its
+    output the moment its main input ends and throws away whatever of that input is still queued (1-2 s, varying from
+    run to run with thread timing: an export's audio came out 28-29 s long under a 30 s picture). The main input is
+    padded on without end (`apad`) so it never ends inside the filter, and the result is cut to `total` after it."""
+    return f"apad[_dk{key}];[_dk{key}][{key}]{compressor},atrim=duration={total:.3f}"
+
+
 def _delay(seconds: float) -> str:
     """Silence of `seconds` in front of a sound layer. ffmpeg 7.1's adelay stamps the silence it inserts with garbage
     timestamps when the input was seeked (-ss) — an AAC take's unlinked sound, a polished cache read from its in point —
@@ -848,7 +856,7 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
                 pass
             elif any(v.duck_clips for v in vos):
                 filters.append("[vobus]asplit[vomix][vokey]")
-                filters.append(f"[{A}][vokey]sidechaincompress=threshold=0.03:ratio=6:attack=80:release=700:makeup=1[Aducked]")
+                filters.append(f"[{A}]{_duck('vokey', 'sidechaincompress=threshold=0.03:ratio=6:attack=80:release=700:makeup=1', total)}[Aducked]")
                 filters.append("[Aducked][vomix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[Avo]")
             else:
                 filters.append(f"[{A}][vobus]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[Avo]")
@@ -890,7 +898,7 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
             if any(m.duck for m, _ in stings):
                 # duck the cue bus under speech in the clips (same sidechain as the background music)
                 filters.append(f"[{A}]asplit[Akeep][Askey]")
-                filters.append("[stbus][Askey]sidechaincompress=threshold=0.04:ratio=5:attack=150:release=900:makeup=1[stducked]")
+                filters.append(f"[stbus]{_duck('Askey', 'sidechaincompress=threshold=0.04:ratio=5:attack=150:release=900:makeup=1', total)}[stducked]")
                 filters.append("[Akeep][stducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[Ast]")
             else:
                 filters.append(f"[{A}][stbus]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[Ast]")
@@ -908,7 +916,7 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
                     f"afade=t=out:st={total - mfo:.3f}:d={mfo:.3f}[music]")
                 if p.music.duck:
                     filters.append(f"[{A}]asplit[Aspeech][Akey]")
-                    filters.append("[music][Akey]sidechaincompress=threshold=0.04:ratio=5:attack=150:release=900:makeup=1[ducked]")
+                    filters.append(f"[music]{_duck('Akey', 'sidechaincompress=threshold=0.04:ratio=5:attack=150:release=900:makeup=1', total)}[ducked]")
                     filters.append("[Aspeech][ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[Amix]")
                 else:
                     filters.append(f"[{A}][music]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[Amix]")
