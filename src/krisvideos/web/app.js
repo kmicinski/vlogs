@@ -1474,11 +1474,16 @@ $('#addBtn').onclick = e => popover(e.currentTarget, [
 ]);
 // Music goes over clips as cues anchored to them (the orange lane). The default is to continue the intro
 // song where it last stopped; "Other music here…" opens a sheet to pick a song and where in it to begin.
-// The target is the marked range (I/O: the clips are split there), else the selected clip, else the clip
-// under the playhead.
+// The target is the marked range (I/O: the clips are split there), else the selected clips — all of them, from
+// the first to the last in timeline order, when several are selected — else the clip under the playhead.
 const songName = f => /(^|\/)sting\.[a-z0-9]+$/i.test(f || '') ? 'the intro song' : (f || '').split('/').pop().replace(/\.[a-z0-9]+$/i, '').replace(/[_-]+/g, ' ').trim();
 function musicTarget() {
   const r = markRange(); if (r) return { body: { range: r }, label: `over ${fmt(r[0])} → ${fmt(r[1])}`, length: r[1] - r[0] };
+  const many = selSegs().filter(s => s.placed);        // several selected: the whole span from the first to the last
+  if (many.length > 1) {
+    const a = many[0], b = many[many.length - 1];
+    return { body: { from: a.id, to: b.id }, label: `over the ${many.length} selected clips (${fmt(a.placed.start)} → ${fmt(b.placed.start + b.placed.duration)})`, length: b.placed.start + b.placed.duration - a.placed.start, many: many.length };
+  }
   const s = seg() || (locate(T) || {}).seg;
   if (s && s.placed) return { body: { from: s.id, to: s.id }, label: `over ${s.kind === 'clip' ? s.clip.replace(/^clips\//, '') : (s.title || 'the card')}`, length: s.placed.duration };
   return null;
@@ -1512,7 +1517,7 @@ async function musicSheet() {
   const tgt = musicTarget(), tot = total();
   const wheres = [];
   if (markRange()) wheres.push(['range', `the marked range (${fmt(MK.in)} → ${fmt(MK.out)})`]);
-  if (tgt && !markRange()) wheres.push(['seg', `${seg() ? 'the selected clip' : 'the clip at the playhead'} (${esc(tgt.label.replace(/^over /, ''))})`]);
+  if (tgt && !markRange()) wheres.push(['seg', tgt.many ? `the ${tgt.many} selected clips ${esc(tgt.label.replace(/^over the \d+ selected clips /, ''))}` : `${seg() ? 'the selected clip' : 'the clip at the playhead'} (${esc(tgt.label.replace(/^over /, ''))})`]);
   wheres.push(['whole', 'the whole vlog']);
   sheet(`<h2>Music here</h2>
     ${field('Song', `<div class="inline"><select id="ms_song" style="flex:1">${info.songs.map(sg => `<option value="${esc(sg.file)}">${esc(sg.name)}${sg.used ? ' · in use' : ''}</option>`).join('')}${!info.songs.some(sg => sg.intro) && info.intro_available ? '<option value="intro">the intro song</option>' : ''}<option value="__pick">Choose a file…</option></select><button class="link" id="ms_pick">Choose…</button></div>`)}
