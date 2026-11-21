@@ -481,6 +481,8 @@ class Output:
     fps: int = 30
     codec: str = "h264"             # h264 | hevc
     quality: str = "high"           # high | medium
+    hdr: bool = False               # export HDR (HLG, 10-bit HEVC): iPhone HDR clips keep their look, SDR clips and
+                                    # titles are placed at SDR brightness inside it; False = SDR (the HDR clips tone-mapped)
     filename: str = ""              # default: <project-name>.mp4
 
 

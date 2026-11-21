@@ -322,13 +322,14 @@ def cmd_trim(cfg, a):
 
 def cmd_set(cfg, a):
     p = _project(cfg, a.project)
-    if a.seg == "audio":        # project-wide audio settings: polish=on|off denoise=10 match_levels=... target_lufs=...
+    if a.seg in ("audio", "output", "style"):        # project-wide settings: audio polish=on denoise=10 · output hdr=true codec=hevc · style transition=fade
+        sect = getattr(p, a.seg)
         for kv in a.pairs:
             k, _, v = kv.partition("=")
-            if not hasattr(p.audio, k):
-                sys.exit(f"unknown audio setting {k}")
-            cur = getattr(p.audio, k)
-            setattr(p.audio, k, v.lower() in ("1", "true", "yes", "on") if isinstance(cur, bool) else type(cur)(v))
+            if not hasattr(sect, k):
+                sys.exit(f"unknown {a.seg} setting {k}")
+            cur = getattr(sect, k)
+            setattr(sect, k, v.lower() in ("1", "true", "yes", "on") if isinstance(cur, bool) else (type(cur)(v) if cur is not None else v))
         p.save()
         print("ok")
         return
@@ -747,6 +748,8 @@ def _progress(frac, secs):
 
 def cmd_render(cfg, a, mode):
     p = _project(cfg, a.project)
+    if getattr(a, "hdr", False):        # this run in HDR (the setting itself: vlog set PROJ output hdr=true)
+        p.output.hdr = True
     plan = render.build_plan(p, mode=mode)
     if a.dry_run:
         print(render.cmd_string(plan))
@@ -844,7 +847,7 @@ def main(argv=None):
     s = sub.add_parser("redo"); s.add_argument("project", nargs="?"); s.set_defaults(fn=lambda c, a: cmd_undo(c, a, True))
     s = sub.add_parser("show"); s.add_argument("project", nargs="?"); s.set_defaults(fn=cmd_show)
     for name, mode in (("preview", "preview"), ("render", "final")):
-        s = sub.add_parser(name); s.add_argument("project", nargs="?"); s.add_argument("--open", action="store_true"); s.add_argument("--dry-run", action="store_true"); s.add_argument("--workers", type=int, default=None, help="ffmpegs at once (default: one per core; 1 = single pass)")
+        s = sub.add_parser(name); s.add_argument("project", nargs="?"); s.add_argument("--open", action="store_true"); s.add_argument("--dry-run", action="store_true"); s.add_argument("--workers", type=int, default=None, help="ffmpegs at once (default: one per core; 1 = single pass)"); s.add_argument("--hdr", action="store_true", help="HDR export (HLG 10-bit HEVC): iPhone HDR clips keep their look")
         s.set_defaults(fn=lambda cfg, a, m=mode: cmd_render(cfg, a, m))
     s = sub.add_parser("serve"); s.add_argument("--port", type=int); s.add_argument("--open", action="store_true"); s.set_defaults(fn=cmd_serve)
     s = sub.add_parser("config"); s.add_argument("pairs", nargs="*"); s.set_defaults(fn=cmd_config)

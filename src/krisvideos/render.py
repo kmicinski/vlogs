@@ -195,12 +195,33 @@ def locate(layout: Layout, t: float) -> tuple[Placed | None, float]:
 # --------------------------------------------------------------------------- graph
 
 def _hdr_chain(mode: str, fit_w: int, fit_h: int) -> str:
+    """HDR source → SDR picture (an SDR export). "vt" is Apple's own conversion on the VideoToolbox hardware (the
+    same picture Photos/QuickTime make of the clip on an SDR screen); "sw" is the software fallback: linear light,
+    a Hable curve, back to BT.709 (zscale + tonemap; this ffmpeg's swscale has no colour-managed scaling)."""
     if mode == "vt":
         return (f"hwupload,scale_vt=w={fit_w}:h={fit_h}:color_matrix=bt709:color_primaries=bt709:"
                 f"color_transfer=bt709,hwdownload,format=p010le,")
     if mode == "sw":
-        return (f"scale={fit_w}:{fit_h}:out_transfer=bt709:out_primaries=bt709:out_color_matrix=bt709:"
-                f"intent=perceptual,")
+        return (f"zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,"
+                f"zscale=t=bt709:m=bt709:r=tv,format=yuv420p,scale={fit_w}:{fit_h}:flags=bicubic,")
+    return ""
+
+
+# An HDR export is HLG (the iPhone's own HDR format), BT.2020, 10-bit. Everything SDR in it — webcam and screen takes,
+# title cards, captions, pictures, credits — is mapped so that SDR white sits at 203 nits (75 % HLG, ITU-R BT.2408):
+# the graphics look as they do in an SDR export while the iPhone footage keeps its highlights and colours.
+HLG_PIX = "yuv420p10le"
+_HLG_OUT = "zscale=p=bt2020:t=arib-std-b67:m=bt2020nc:r=tv:npl=203"
+TO_HLG_YUV = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709," + _HLG_OUT       # an SDR video
+TO_HLG_RGB = "format=gbrp,setparams=color_primaries=bt709:color_trc=bt709," + _HLG_OUT             # a PNG (sRGB)
+HLG_TAGS = "setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc"
+
+
+def _hdr_passthrough(info: MediaInfo) -> str:
+    """An HDR source inside an HDR export: HLG footage is used as it is; PQ (HDR10 / Dolby Vision profile 5)
+    is re-expressed as HLG with a 1000-nit peak."""
+    if info.color_transfer == "smpte2084":
+        return "zscale=p=bt2020:t=arib-std-b67:m=bt2020nc:r=tv:npl=1000,"
     return ""
 
 
@@ -415,6 +436,10 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
     picks the streams built (a shard is video only, the whole sound is one audio pass). `lenses`: the config's
     camera lens corrections (default: read from the config file)."""
     infos = infos if infos is not None else probe_project(p)
+    # an HDR export (HLG 10-bit): no tone-map on the HDR clips, the SDR sources mapped into HLG, a 10-bit graph
+    hdr_out = bool(mode == "final" and p.output.hdr)
+    PIX = HLG_PIX if hdr_out else "yuv420p"
+    OVF = ":format=yuv420p10" if hdr_out else ""        # overlay keeps the 10-bit picture (its default is 8-bit)
     if lenses is None:
         try:
             lenses = Config.load().lenses
@@ -443,6 +468,19 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
         inputs.extend(args)
         n_in += 1
         return n_in - 1
+
+    def png_frames(k: int, fades: list[str], extra: str, label: str) -> None:
+        """A PNG input (RGBA, sRGB) as frames to lay over the picture. In an HDR export its colours are first
+        mapped into HLG (white at 203 nits) with the alpha kept aside (zimg does not carry alpha; alphamerge is
+        8-bit, which is plenty for graphics), so titles and captions sit at SDR brightness on an HDR screen."""
+        chain = "".join("," + x for x in fades) + extra
+        if not hdr_out:
+            filters.append(f"[{k}:v]format=rgba{chain}[{label}]")
+            return
+        filters.append(f"[{k}:v]format=rgba{chain},split[{label}c][{label}a]")
+        filters.append(f"[{label}a]alphaextract[{label}al]")
+        filters.append(f"[{label}c]{TO_HLG_RGB},format=yuv420p[{label}cc]")
+        filters.append(f"[{label}cc][{label}al]alphamerge[{label}]")
 
     # a video-only run never decodes the sound and an audio-only run never decodes the pictures
     only = ["-an"] if not want_a else (["-vn"] if not want_v else [])
@@ -482,7 +520,8 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
                 c = _hexcolor(bg)
                 fade = f",fade=t=in:st=0:d={tf:.3f}:c={c},fade=t=out:st={dur - tf:.3f}:d={tf:.3f}:c={c}"
             # NB: `fps` must come after trim/setpts/fade, or the stream loses its constant frame rate and xfade refuses it
-            filters.append(f"[{k}:v]format=yuv420p,setsar=1,trim=duration={dur + 0.25:.3f},setpts=PTS-STARTPTS{fade},{exact},settb=AVTB[v{i}]")
+            card = f"{TO_HLG_RGB},format={PIX}" if hdr_out else "format=yuv420p"
+            filters.append(f"[{k}:v]{card},setsar=1,trim=duration={dur + 0.25:.3f},setpts=PTS-STARTPTS{fade},{exact},settb=AVTB[v{i}]")
             if want_a:
                 filters.append(f"anullsrc=r=48000:cl=stereo:d={dur:.3f}[a{i}]")
         else:
@@ -494,7 +533,8 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
             seek_at, back = _lead_in(pl.src_in, info, FPS / s.speed) if want_v else (pl.src_in, 0.0)
             seek = ["-ss", f"{seek_at:.3f}"] if seek_at > 0 else []
             src_len = (pl.src_out - pl.src_in) + 0.25 * s.speed
-            k = add_input(only + _hwdec(info, hdr_mode, want_v) + seek + ["-t", f"{src_len + back:.3f}", "-i", str(src)])
+            tone = info.hdr and hdr_mode != "none" and not hdr_out        # HDR footage tone-mapped for an SDR export
+            k = add_input(only + _hwdec(info, hdr_mode if tone else "none", want_v) + seek + ["-t", f"{src_len + back:.3f}", "-i", str(src)])
             vchain = _grid_chain(FPS, s.speed, back, src_len)
             if s.speed != 1.0:
                 vchain.append(f"setpts=PTS/{s.speed:.6g}")
@@ -505,13 +545,15 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
             # wide-angle webcam: straighten the barrel distortion at the source resolution, before scaling
             # (an HDR source goes through the tone-map first: lenscorrection is 8-bit only)
             lens = lens_filter(lens_params(s.lens, s.cam, lenses))
-            if lens and not (info.hdr and hdr_mode != "none"):
+            if lens and not info.hdr:
                 vchain.append(lens)
-            if info.hdr and hdr_mode != "none":
+            if tone:
                 any_hdr = True
                 vchain.append(_hdr_chain(hdr_mode, fw, fh).rstrip(","))
                 if lens:
                     vchain.append(lens)
+            elif info.hdr and hdr_out and _hdr_passthrough(info):
+                vchain.append(_hdr_passthrough(info).rstrip(","))
             if s.fit == "cover":
                 vchain.append(f"scale={bw}:{bh}:force_original_aspect_ratio=increase:flags=bicubic,crop={bw}:{bh}")
                 fw, fh = bw, bh
@@ -519,7 +561,9 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
                 vchain.append(f"scale={fw}:{fh}:flags=bicubic")
             if (fw, fh) != (W, H):
                 vchain.append(f"pad={W}:{H}:{bx + (bw - fw) // 2}:{by + (bh - fh) // 2}:color=black")
-            vchain.append(f"setsar=1,format=yuv420p,trim=duration={dur + 0.25:.3f},setpts=PTS-STARTPTS,{exact}")
+            if hdr_out and not info.hdr:
+                vchain.append(TO_HLG_YUV)
+            vchain.append(f"setsar=1,format={PIX},trim=duration={dur + 0.25:.3f},setpts=PTS-STARTPTS,{exact}")
             if want_v:
                 filters.append(f"[{k}:v]{','.join(vchain)}[vb{i}]")
             cur = f"vb{i}"
@@ -540,7 +584,8 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
                 pseek, pback = _lead_in(max(0.0, pin), pinfo, FPS / rate) if want_v else (max(0.0, pin), 0.0)     # lead-in, as for the clip above
                 seek = ["-ss", f"{pseek:.3f}"] if pseek > 0 else []
                 psrc_len = (pl.src_out - pl.src_in) * (pip.speed or 1.0) + max(0.0, -pin) + 0.5
-                kp = add_input(only + _hwdec(pinfo, hdr_mode, want_v) + seek + ["-t", f"{psrc_len + pback:.3f}", "-i", str(ppath)])
+                ptone = pinfo.hdr and hdr_mode != "none" and not hdr_out
+                kp = add_input(only + _hwdec(pinfo, hdr_mode if ptone else "none", want_v) + seek + ["-t", f"{psrc_len + pback:.3f}", "-i", str(ppath)])
                 # where (in output seconds from the clip's start) the inset's footage runs out; past that
                 # it dissolves away over PIP_FADE and the clip shows again
                 pend = (pinfo.duration - pin) / rate if pinfo.duration and rate > 0 else dur
@@ -558,26 +603,30 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
                     pchain.append(f"setpts=PTS/{rate:.6g}")
                     pchain.append(f"fps={FPS}")
                 plens = lens_filter(lens_params(None, pip.cam, lenses))   # the camera as the inset of a screen take
-                if plens and not (pinfo.hdr and hdr_mode != "none"):
+                if plens and not pinfo.hdr:
                     pchain.append(plens)
-                if pinfo.hdr and hdr_mode != "none":
+                if ptone:
                     any_hdr = True
                     pchain.append(_hdr_chain(hdr_mode, *_fit(pinfo.width, pinfo.height, pw, ph)).rstrip(","))
                     if plens:
                         pchain.append(plens)
+                elif pinfo.hdr and hdr_out and _hdr_passthrough(pinfo):
+                    pchain.append(_hdr_passthrough(pinfo).rstrip(","))
                 if pip.fit == "contain":
                     qw, qh = _fit(pinfo.width, pinfo.height, pw, ph)
                     pchain.append(f"scale={qw}:{qh}:flags=bicubic,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:color=black")
                 else:
                     pchain.append(f"scale={pw}:{ph}:force_original_aspect_ratio=increase:flags=bicubic,crop={pw}:{ph}")
-                pchain.append(f"setsar=1,format=yuv420p,trim=duration={pdur:.3f},setpts=PTS-STARTPTS,fps={FPS}")
+                if hdr_out and not pinfo.hdr:
+                    pchain.append(TO_HLG_YUV)
+                pchain.append(f"setsar=1,format={PIX},trim=duration={pdur:.3f},setpts=PTS-STARTPTS,fps={FPS}")
                 radius = max(2, int(min(W, H) * 0.02))
                 # when the footage runs out early the inset (and its shadow) dissolve out and the overlay
                 # ends (eof_action=pass: the clip shows again); otherwise the last frame stays up to the end
                 eof = "pass" if ends_early else "repeat"
                 if covers:                     # no mask, no shadow: the inset simply replaces the picture
                     filters.append(f"[{kp}:v]{','.join(pchain)}" + (f",format=yuva420p,{pfade}" if ends_early else "") + f"[pa{i}]")
-                    filters.append(f"[{cur}][pa{i}]overlay=0:0:eof_action={eof}[pp{i}]")
+                    filters.append(f"[{cur}][pa{i}]overlay=0:0:eof_action={eof}{OVF}[pp{i}]")
                     cur = f"pp{i}"
                 else:
                     if pip.shape in ("round", "circle"):
@@ -591,8 +640,8 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
                     ks = add_input(["-loop", "1", "-framerate", str(FPS), "-t", f"{pdur:.3f}",
                                     "-i", str(titles.render_pip_shadow(p.cache_dir, W, H, px, py, pw, ph, pip.shape, radius))])
                     filters.append(f"[{ks}:v]format=yuva420p,fps={FPS}" + (f",{pfade}" if ends_early else "") + f"[psh{i}]")
-                    filters.append(f"[{cur}][psh{i}]overlay=0:0:eof_action=pass[ps{i}]")
-                    filters.append(f"[ps{i}][pa{i}]overlay={px}:{py}:eof_action={eof}[pp{i}]")
+                    filters.append(f"[{cur}][psh{i}]overlay=0:0:eof_action=pass{OVF}[ps{i}]")
+                    filters.append(f"[ps{i}][pa{i}]overlay={px}:{py}:eof_action={eof}{OVF}[pp{i}]")
                     cur = f"pp{i}"
             # captions/overlays
             ovs = list(s.overlays)
@@ -616,9 +665,9 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
                     fades.append(f"fade=t=in:st={a:.3f}:d={f_in:.3f}:alpha=1")
                 if b0 <= dur + 1e-3:
                     fades.append(f"fade=t=out:st={b - f_in:.3f}:d={f_in:.3f}:alpha=1")
-                filters.append(f"[{ko}:v]format=rgba{''.join(',' + x for x in fades)}[ov{i}_{j}]")
+                png_frames(ko, fades, "", f"ov{i}_{j}")
                 filters.append(
-                    f"[{cur}][ov{i}_{j}]overlay=0:0:eof_action=pass:enable='between(t,{a:.3f},{b:.3f})'[vo{i}_{j}]")
+                    f"[{cur}][ov{i}_{j}]overlay=0:0:eof_action=pass:enable='between(t,{a:.3f},{b:.3f})'{OVF}[vo{i}_{j}]")
                 cur = f"vo{i}_{j}"
             if want_v:
                 filters.append(f"[{cur}]settb=AVTB[v{i}]")
@@ -706,8 +755,8 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
             fades.append(f"fade=t=in:st=0:d={fd:.3f}:alpha=1")
         if fd > 0 and b0 <= total + 1e-3:
             fades.append(f"fade=t=out:st={d - fd:.3f}:d={fd:.3f}:alpha=1")
-        filters.append(f"[{k}:v]format=rgba{''.join(',' + x for x in fades)},setpts=PTS-STARTPTS+{a:.3f}/TB[{tag}{n}]")
-        filters.append(f"[{V}][{tag}{n}]overlay=0:0:eof_action=pass:enable='between(t,{a:.3f},{b:.3f})'[V{tag}{n}]")
+        png_frames(k, fades, f",setpts=PTS-STARTPTS+{a:.3f}/TB", f"{tag}{n}")
+        filters.append(f"[{V}][{tag}{n}]overlay=0:0:eof_action=pass:enable='between(t,{a:.3f},{b:.3f})'{OVF}[V{tag}{n}]")
         V = f"V{tag}{n}"
 
     # pictures over the video (the images track), stacked in list order, each fading in and out
@@ -734,7 +783,7 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
     if st.fade_out > 0 and last:
         fo = min(st.fade_out, full.total / 2)
         vf.append(f"fade=t=out:st={total - fo:.3f}:d={fo:.3f}")
-    vf.append("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709")
+    vf.append(f"format={PIX}," + (HLG_TAGS if hdr_out else "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"))
     if want_v:
         filters.append(f"[{V}]{','.join(vf)}[vout]")
 
@@ -873,7 +922,9 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
         pixels = W * H * FPS
         base = {"high": 16_000_000, "medium": 9_000_000}.get(p.output.quality, 16_000_000)
         br = int(base * pixels / (1920 * 1080 * 30))
-        if p.output.codec == "hevc":
+        if hdr_out:        # HLG 10-bit HEVC on the hardware (h264 has no 10-bit there); the bits an HDR picture needs
+            venc = ["-c:v", "hevc_videotoolbox", "-b:v", str(br), "-tag:v", "hvc1", "-profile:v", "main10"]
+        elif p.output.codec == "hevc":
             venc = ["-c:v", "hevc_videotoolbox", "-b:v", str(int(br * 0.6)), "-tag:v", "hvc1", "-profile:v", "main"]
         else:
             venc = ["-c:v", "h264_videotoolbox", "-b:v", str(br), "-profile:v", "high", "-tag:v", "avc1"]
@@ -887,8 +938,12 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
     cmd += inputs
     cmd += ["-filter_complex", ";\n".join(filters)]
     if want_v:
-        cmd += ["-map", "[vout]"] + venc + ["-r", str(FPS), "-pix_fmt", "yuv420p", "-color_primaries:v", "bt709",
-                                            "-color_trc:v", "bt709", "-colorspace:v", "bt709"]
+        if hdr_out:
+            cmd += ["-map", "[vout]"] + venc + ["-r", str(FPS), "-pix_fmt", "p010le", "-color_primaries:v", "bt2020",
+                                                "-color_trc:v", "arib-std-b67", "-colorspace:v", "bt2020nc"]
+        else:
+            cmd += ["-map", "[vout]"] + venc + ["-r", str(FPS), "-pix_fmt", "yuv420p", "-color_primaries:v", "bt709",
+                                                "-color_trc:v", "bt709", "-colorspace:v", "bt709"]
     if want_a:
         cmd += ["-map", "[aout]"] + aenc
     if part == "both":

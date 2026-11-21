@@ -83,7 +83,13 @@ between masthead and date card (`intro_black_hold`), title-card colors for new v
    stay on the frames they were placed over when you trim, move or delete clips.
 4. **Render preview** (⌘⏎) for the exact ffmpeg output; the player switches to it
    automatically while it's up to date.
-5. **Export ▾** → pick a preset (Share 1080p, Small 720p, HEVC, 4K) → *Show in Finder*.
+5. **Export ▾** → pick a preset (Share 1080p, Small 720p, HEVC, **HDR**, 4K) → *Show in Finder*.
+   iPhone clips are HDR (HLG): the SDR presets tone-map them the way Apple does for an SDR screen,
+   which looks flat next to the original on an iPhone or a Mac's XDR display. The **HDR** presets
+   export HLG 10-bit HEVC instead: the iPhone footage keeps its highlights and colours (YouTube,
+   Photos and QuickTime show it as HDR), while webcam and screen takes, title cards, captions and
+   pictures are placed at normal SDR brightness inside it. `output: {hdr: true}` in the YAML,
+   `vlog render PROJ --hdr`, or `vlog set PROJ output hdr=true`.
 
 A new vlog can pull that day's clips from Immich automatically (checkbox in *New vlog*),
 in the order they were shot.

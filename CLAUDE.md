@@ -280,6 +280,23 @@ through `_delay(seconds)` = `adelay=…:all=1,asetpts=N/SR/TB`. Kind-clip layers
 (`atrim=duration`). Scratchpad tests: `test_vfr.py` (frame gaps / short footage, serial = parallel), `test_layers.py`
 (layer placement, raw and polished).
 
+HDR export (2026-11-20; Kris: iPhone clips "look like shit" after export — measured: the SDR export's tone-map equals
+Apple's own `avconvert` SDR conversion to within 1 % and the encoder loses < 1 dB, so the loss is HDR→SDR itself).
+`output.hdr: true` (GUI presets "HDR · 1080p HEVC" / "4K · HDR HEVC", `vlog render --hdr`, `vlog set PROJ output
+hdr=true`; `vlog set` now takes `audio|output|style` sections) makes `build_plan` run a 10-bit graph (`hdr_out`, `PIX`
+= `yuv420p10le`, every `overlay` gets `:format=yuv420p10` or it would drop to 8-bit): HLG sources pass through
+untouched (bit-identical through scale at the same size), PQ sources go `zscale` → HLG at 1000 nits
+(`_hdr_passthrough`), SDR videos get `TO_HLG_YUV` after their scale/pad and PNGs `TO_HLG_RGB` (zscale to BT.2020 HLG
+with `npl=203`: SDR white → 75 % HLG = 203 nits, BT.2408; measured 721/1023), RGBA overlays go through `png_frames`
+(split → alphaextract / colour via zscale → alphamerge, 8-bit: zimg drops alpha and alphamerge is 8-bit only), the
+final `HLG_TAGS` setparams, encoder `hevc_videotoolbox -profile:v main10 -pix_fmt p010le` at the full `br` (16 Mb/s
+at 1080p30) with BT.2020/arib-std-b67 flags. Previews stay SDR. The software SDR fallback `_hdr_chain("sw")` is now
+zscale + `tonemap=hable` (the old swscale options don't exist in this ffmpeg). zscale IS available in this ffmpeg
+(only drawtext is missing). Scratchpad test `test_hdr.py` (tags, frame count, white card / white clip at 721, caption
+drawn, HLG clip PSNR ≥ 38 dB vs source, serial = parallel, SDR still 709). Lens correction is skipped on HDR sources
+in either mode (8-bit filter). When Kris says "the iPhone clips look dull/washed out in the export" → the HDR preset
+(or explain SDR); "make it play everywhere" → an SDR preset.
+
 ## Development
 - `uv sync`; run with `.venv/bin/vlog ...`; GUI: `.venv/bin/vlog serve --port 8799`.
 - Test with synthetic clips (`ffmpeg -f lavfi -i testsrc2=size=1080x1920:rate=30 ...`) and
@@ -288,7 +305,7 @@ through `_delay(seconds)` = `adelay=…:all=1,asetpts=N/SR/TB`. Kind-clip layers
   `filter_complex`; segments are joined pairwise with `concat` (cut) or `xfade`/`acrossfade`.
   Every segment must end at `settb=AVTB`, `yuv420p`, 48k stereo, with `fps=N` placed *after*
   trim/setpts/fade (those drop the constant-frame-rate flag and xfade then refuses the input).
-- This ffmpeg (Homebrew 9.x) has **no drawtext/zscale**: all text is Pillow PNG overlays
-  (`titles.py`), HDR→SDR goes through VideoToolbox `scale_vt` with a swscale fallback.
+- This ffmpeg (Homebrew 7.1) has **no drawtext** (zscale and tonemap are there): all text is Pillow PNG
+  overlays (`titles.py`), HDR→SDR goes through VideoToolbox `scale_vt` with a zscale/tonemap fallback.
 - `ffmpeg -vsync` is gone; use `-fps_mode`.
 - Rebuild the app bundle after moving the repo: `uv run python scripts/make_app.py`.

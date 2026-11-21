@@ -2211,14 +2211,16 @@ function startRender(kind) {
 }
 $('#renderPreviewBtn').onclick = () => startRender('preview');
 const PRESETS = [
-  { label: 'Share · 1080p H.264', desc: 'iMessage / AirDrop friendly', output: { resolution: 1080, codec: 'h264', quality: 'high' } },
-  { label: 'Small · 720p H.264', desc: 'smaller file', output: { resolution: 720, codec: 'h264', quality: 'medium' } },
-  { label: 'High quality · 1080p HEVC', desc: 'better quality per MB', output: { resolution: 1080, codec: 'hevc', quality: 'high' } },
-  { label: '4K · HEVC', desc: 'only if the clips are 4K', output: { resolution: 2160, codec: 'hevc', quality: 'high' } },
+  { label: 'Share · 1080p H.264', desc: 'iMessage / AirDrop friendly', output: { resolution: 1080, codec: 'h264', quality: 'high', hdr: false } },
+  { label: 'Small · 720p H.264', desc: 'smaller file', output: { resolution: 720, codec: 'h264', quality: 'medium', hdr: false } },
+  { label: 'High quality · 1080p HEVC', desc: 'better quality per MB', output: { resolution: 1080, codec: 'hevc', quality: 'high', hdr: false } },
+  { label: 'HDR · 1080p HEVC', desc: 'iPhone HDR clips keep their look (YouTube, iPhone, Mac)', output: { resolution: 1080, codec: 'hevc', quality: 'high', hdr: true } },
+  { label: '4K · HEVC', desc: 'only if the clips are 4K', output: { resolution: 2160, codec: 'hevc', quality: 'high', hdr: false } },
+  { label: '4K · HDR HEVC', desc: '4K clips, HDR kept', output: { resolution: 2160, codec: 'hevc', quality: 'high', hdr: true } },
 ];
 $('#exportBtn').onclick = e => {
   const cur = P.output;
-  popover(e.currentTarget, PRESETS.map(pr => ({ label: pr.label, k: pr.desc, sel: pr.output.resolution === cur.resolution && pr.output.codec === cur.codec && pr.output.quality === cur.quality, fn: () => guard(async () => { await patchProject({ output: pr.output }); startRender('render'); }) })));
+  popover(e.currentTarget, PRESETS.map(pr => ({ label: pr.label, k: pr.desc, sel: pr.output.resolution === cur.resolution && pr.output.codec === cur.codec && pr.output.quality === cur.quality && !!pr.output.hdr === !!cur.hdr, fn: () => guard(async () => { await patchProject({ output: pr.output }); startRender('render'); }) })));
 };
 $('#revealBtn').onclick = () => P.final && api('POST', '/api/reveal', { path: P.final.path });
 $('#openBtn').onclick = () => P.final && api('POST', '/api/open', { path: P.final.path });
