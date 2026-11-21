@@ -29,7 +29,8 @@ file, `fade_in`/`fade_out` — None = automatic (2026-11-20): `render.sting_fade
 back and the pieces of a split join without a dip; a number forces it; the JSON carries the effective numbers plus
 `fade_in_auto`/`fade_out_auto`, PATCH with null/"" returns to automatic, the inspector's fields show "auto · n" when
 empty; `addMusic` no longer forces 1.5/2 s fades on a continuation — `loop`, `credit` text + `credit_pos`/`credit_for`); `render.sting_span` maps them
-to timeline times; they are mixed before the (legacy, looping) music bus and never duck clips.
+to timeline times (a cue stops where the next segment crossfades in, so a cue on that segment never plays on top of it:
+Kris's end card faded in over 0.5 s and the same song played twice half a second apart, 2026-11-20); they are mixed before the (legacy, looping) music bus and never duck clips.
 `edits.split_segment`/`cut_range` keep a cue over both pieces of a split clip; `edits.split_sting`
 splits a cue at a timeline time into two seamless pieces (splitting the clip there), `continue_sting`
 /`last_cue_with` pick a song up where it stopped. Server: `POST stings` takes `from`/`to`, `range:

@@ -159,7 +159,14 @@ def sting_span(layout: Layout, m) -> tuple[float, float] | None:
         return None
     if a.index > b.index:
         a, b = b, a
-    return a.start, b.end
+    end = b.end
+    nx = next((pl for pl in layout.placed if pl.index == b.index + 1), None)
+    if nx is not None and nx.start < end - 1e-3:
+        # the next segment crossfades in over the end of this one: the cue stops where that segment (and any cue on
+        # it) begins, so two cues never play on top of each other through a transition (2026-11-20: the same song
+        # twice, half a second apart, through a 0.5 s fade into the end card)
+        end = nx.start
+    return a.start, end
 
 
 def sting_fades(p: Project, layout: Layout, m) -> tuple[float, float]:
