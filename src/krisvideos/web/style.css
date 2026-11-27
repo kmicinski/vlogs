@@ -513,6 +513,7 @@ body.pk-on { overflow: hidden; }
 .pill.narrate:hover { background: #2a2a31; }
 .narr-dot { width: 8px; height: 8px; border-radius: 50%; background: #ff453a; box-shadow: 0 0 0 3px rgba(255,69,58,.22); }
 body.nr-on { overflow: hidden; }
+body.nr-on #toast { z-index: 70; bottom: 96px; }
 .nr { position: fixed; inset: 0; z-index: 45; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; color: #f2f2f4;
   background: radial-gradient(1200px 700px at 30% -10%, #23232b 0%, #121215 55%, #0b0b0d 100%);
   --nr-red: #ff453a; --nr-ok: #30d158; --nr-warn: #ff9f0a; --nr-accent: #0a84ff; --nr-line: rgba(255,255,255,.08); --nr-dim: rgba(235,235,245,.55); --nr-faint: rgba(235,235,245,.32); }
