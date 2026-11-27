@@ -1800,7 +1800,7 @@ def create_app(cfg: Config) -> FastAPI:
             pp.save()                         # only the waiting list changed: not an undo step
 
     if not getattr(ai, "_server_hooked", False):
-        media.AFTER_PREPARE.append(lambda p, rel: ai.analyze_async(p.folder, rel, cfg))
+        media.ON_LAND.append(lambda p, rel: ai.analyze_async(p.folder, rel, cfg))   # not after prepare: no proxy wait
         ai.AFTER.append(on_analyzed)
         ai._server_hooked = True
 

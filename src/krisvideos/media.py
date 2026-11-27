@@ -116,11 +116,19 @@ def import_file(p: Project, src: Path, copy: bool = True) -> str:
     return f"clips/{dst.name}"
 
 
-AFTER_PREPARE: list = []      # callbacks(project, src_rel) once a clip is prepared (the server queues the AI look)
+AFTER_PREPARE: list = []      # callbacks(project, src_rel) once a clip is prepared
+ON_LAND: list = []            # callbacks(project, src_rel) the moment a clip lands, before it is prepared (the
+                              # server queues the AI look here: it needs the file, not the proxy or loudness)
 
 
 def prepare_async(p: Project, src_rel: str) -> None:
     """Kick off thumbnail + (if needed) proxy + loudness in the background, at low CPU priority."""
+    for cb in list(ON_LAND):
+        try:
+            cb(p, src_rel)
+        except Exception as e:  # pragma: no cover
+            print(f"[media] on-land hook failed for {src_rel}: {e}")
+
     def work():
         _bg.low = True
         try:

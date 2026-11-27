@@ -314,16 +314,25 @@ Since 2026-11-26 the app is hosted on the `sonic` server and Kris uses it from t
   Clips used in another vlog start unpicked ("used Nov 24"); clips < 1 s too. Apply = download, add in order,
   take unpicked ones off the timeline: one undo step. Keys: arrows, Space, Enter (closer look), A / ⇧A, [ ], ⌘⏎.
 - `ai.py` (optional extra `uv sync --extra ai` — a plain `uv sync` REMOVES torch/whisper/ultralytics; models via
-  `scripts/get-ai-models.sh` into config `ai_models_dir`): per clip `cache/<name>.ai.json` = samples ~1/s
-  `[t, people, area, conf, luma, sharp, motion]` (YOLO yolo11s on keyframes) + Whisper large-v3-turbo words.
-  CTranslate2 needs CUDA 12 cuBLAS/cuDNN from the nvidia-*-cu12 wheels (`_cuda12_libs` preloads them; torch is
-  CUDA 13). `empty_spans` = nobody in frame and nothing said for ≥ `ai_min_gap` (3 s), padded 0.5 s;
-  `keep_ranges`, `summary`, `activity` (5-s footage log rows) derive from the raw signals.
-- Auto-cut: `media.prepare_async` → `ai.analyze_async` (one GPU worker) → `on_analyzed` (server) →
+  `scripts/get-ai-models.sh` into config `ai_models_dir`): per clip `cache/<name>.ai.json` (`VERSION` 2) = samples
+  ~1/s `[t, people, area, conf, luma, sharp, motion]` (YOLO yolo11s fp16 on keyframes), `sig` (per sample, 128
+  base64 chars: 8×8 Y + 4×4 CrCb thumbnail) + Whisper large-v3-turbo words. CTranslate2 needs CUDA 12 cuBLAS/cuDNN
+  from the nvidia-*-cu12 wheels (`_cuda12_libs` preloads them; torch is CUDA 13). `empty_spans` = nobody in frame and
+  nothing said for ≥ `ai_min_gap` (3 s), padded 0.5 s; `keep_ranges`, `summary`, `activity` (5-s footage log rows),
+  `scenes(a, min_len=4)` (coherent stretches split on a view change / drift / people or talking starting or
+  stopping: start, end, people, people_frac, motion, luma, speech, words, said, rep = typical sharp frame time, sig)
+  derive from the raw signals; `similar(sig1, sig2)` 0–1 (≥ 0.7 same place, other rooms ~0.3–0.5), `sig_distance`,
+  `sig_at(a, t)`. Speed: frames decode on NVDEC (`hw.keyframe_decode_args`, redone on the CPU if ffmpeg fails) in a
+  reader thread while YOLO runs batches of 16 and Whisper listens in parallel: 24-min HEVC clip 85–160 s → 9–13 s,
+  a 61-min set of 23 clips in 61 s. Whisper: Silero VAD defaults (shorter silences clipped replies), plus
+  `hallucination_silence_threshold`, dropping loops / unsure / lone "Thank you." segments; words clamped to ≤ 1.5 s.
+- Auto-cut: a clip landing (`media.prepare_async` → `media.ON_LAND`, before thumbnail/proxy) → `ai.analyze_async`
+  (one worker; `ai.GPU` lock held by every `analyze`) → `on_analyzed` (server) →
   `ai.autocut_ready` cuts segments listed in project.yaml `ai.pending` (set by `autocut_new` when a clip is added
   before its analysis exists); a clip with nobody in it is removed. Events go to `ai.log` (GUI toast); one undo step.
   Clips with a pip or overlays are left alone. CLI `vlog analyze PROJ`, `vlog autocut PROJ [sN...]`.
-  Speed: ~17-20x realtime per clip (frames dominate; Whisper on GPU is seconds).
+  Many clips: `ai.analyze_many(folder, srcs, cfg, progress(done, total, src, step), cancel=Event, errors={})` →
+  {src: analysis}; cached ones at once, joins jobs already queued, a bad file goes to `errors` and the rest go on.
 - Dev sandbox: `KRISVIDEOS_CONFIG_DIR=/mnt/nvme2tb/kmicinski/kv-dev` (own config + vlogs, real Immich, test clips in
   `raw/`), headless Chromium for UI checks in `kv-dev/pw` (Playwright, `PLAYWRIGHT_BROWSERS_PATH=kv-dev/pw/browsers`).
 
