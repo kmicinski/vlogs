@@ -15,7 +15,9 @@ Two engines share one pipeline:
           reveal) play slower than its middle. Then `_fit` hits the target length with one global
           compression factor (bisection), dropping the least valuable pieces only when even the
           fastest version is too long; at least one talk piece always survives.
-  claude  headless Claude Code (Kris's subscription, `claude -p`; no API key) gets a footage log (the
+  claude  (only when asked for: engine="claude"; "auto" means local) headless Claude Code on Kris's claude.ai
+          subscription — `claude_subscription_ok` checks the login before each run and every credential that could
+          bill per token is stripped from its environment (`_clean_env`), so it never spends money — gets a footage log (the
           local candidates + a 10-s activity table per clip) and contact sheets (labelled frames, one
           JPEG per clip or a few short clips) and returns an edit decision list with a narrator note per
           piece. Its answer is validated and repaired (clips exist, times inside them, shooting order,
@@ -616,6 +618,16 @@ def _gather(folder: Path, srcs: list[str], cfg: Config, progress, cancel) -> _Fo
     analyses, durations = {}, {}
     missing = [s for s in srcs if (folder / s).exists() and ai.load(folder / "cache", folder / s) is None]
     can = ai.available(cfg)["ok"] if missing else True
+    many = getattr(ai, "analyze_many", None)
+    if missing and can and many:
+        # the batched analysis (when ai.py has it) keeps the GPU busy across clips; whatever it leaves undone
+        # is picked up one by one below
+        _say(progress, f"analyzing {len(missing)} clip{'s' if len(missing) > 1 else ''}")
+        try:
+            many(folder, missing, cfg=cfg)
+        except Exception:
+            pass
+        missing = [s for s in missing if ai.load(folder / "cache", folder / s) is None]
     for n, s in enumerate(srcs):
         _check(cancel)
         f = folder / s
@@ -624,7 +636,7 @@ def _gather(folder: Path, srcs: list[str], cfg: Config, progress, cancel) -> _Fo
             continue
         a = ai.load(folder / "cache", f)
         if a is None and can:
-            _say(progress, f"analyzing {Path(s).name} ({missing.index(s) + 1} of {len(missing)})")
+            _say(progress, f"analyzing {Path(s).name} ({missing.index(s) + 1 if s in missing else 1} of {len(missing)})")
             try:
                 a = ai.analyze(folder, s, cfg=cfg)
             except Exception as e:            # one bad file should not sink the plan
@@ -961,13 +973,42 @@ or "cand", plus "in", "out" (seconds in the clip), "speed", "note", "priority".
 """
 
 
+# Variables that could make the claude CLI bill per token (an API key, a gateway, a cloud provider) instead of
+# using the claude.ai subscription it is logged in with: none of them reach it. Plus our own Claude Code session's
+# variables, when the planner runs inside one.
+_PAID_PREFIXES = ("ANTHROPIC", "CLAUDE", "AWS_", "GOOGLE", "GCLOUD", "CLOUDSDK", "VERTEX", "BEDROCK", "AZURE")
+_KEEP = ("CLAUDE_CONFIG_DIR",)       # where the subscription login lives, if not ~/.claude
+
+
 def _clean_env() -> dict:
-    """The environment for the claude child: no API key (it must use Kris's subscription login, not the paid API)
-    and none of the variables of a Claude Code session we may be running inside."""
+    """The environment for every `claude` child: the subscription (OAuth) login is the only credential left, so it
+    can never fall back to pay-per-token API billing (ANTHROPIC_API_KEY / _AUTH_TOKEN / _BASE_URL,
+    CLAUDE_CODE_USE_BEDROCK / _VERTEX / _FOUNDRY, AWS / Google credentials are all removed)."""
     env = {k: v for k, v in os.environ.items()
-           if not (k.startswith("CLAUDE") or k.startswith("ANTHROPIC") or k in ("AI_AGENT",))}
+           if k in _KEEP or not (k.upper().startswith(_PAID_PREFIXES) or k in ("AI_AGENT",))}
     env.setdefault("HOME", str(Path.home()))
     return env
+
+
+def claude_subscription_ok() -> tuple[bool, str]:
+    """(ok, why): may the Smart planner run? Only on this server's claude.ai *subscription* login, never API billing.
+    Asks `claude auth status` (JSON) with the same cleaned environment the planner runs it with, and requires
+    loggedIn, authMethod "claude.ai", apiProvider "firstParty" and a subscriptionType. Checked before every run."""
+    exe = claude_bin()
+    if not exe:
+        return False, "the claude command isn't installed on this server"
+    try:
+        r = subprocess.run([exe, "auth", "status"], env=_clean_env(), capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL)
+        st = json.loads(r.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False, "couldn't check how claude is logged in"
+    if not isinstance(st, dict) or st.get("loggedIn") is not True:
+        return False, "claude isn't logged in on this server"
+    if st.get("authMethod") != "claude.ai" or st.get("apiProvider") != "firstParty" or not st.get("subscriptionType"):
+        return False, (f"claude is logged in with {st.get('authMethod') or '?'} / {st.get('apiProvider') or '?'}, "
+                       "not a claude.ai subscription")
+    return True, f"claude.ai {st.get('subscriptionType')} subscription"
 
 
 def run_claude(workdir: Path, prompt_text: str, schema: dict, model: str = CLAUDE_MODEL, timeout: float = CLAUDE_TIMEOUT,
@@ -1184,8 +1225,9 @@ def project_sources(p, every: bool = False) -> list[str]:
 def make_plan(folder: Path, srcs: list[str], target_secs: float, prompt: str = "", engine: str = "auto",
               cfg: Config | None = None, progress=None, cancel=None, model: str | None = None) -> Plan:
     """Plan a first cut of `srcs` (project-relative clip paths) about `target_secs` long.
-    engine: local | claude | auto (Claude when its command is there, else local; a Claude failure falls back to
-    the local plan with a warning). `progress(text)` hears what it is doing; `cancel` is an Event or a callable."""
+    engine: local | auto (= local) | claude. Claude runs only when asked for by name, and only on this server's
+    claude.ai subscription login (`claude_subscription_ok`, never API billing); otherwise, or when it fails, the
+    local plan is used with a warning. `progress(text)` hears what it is doing; `cancel` is an Event or a callable."""
     cfg = cfg or Config.load()
     folder = Path(folder)
     target = max(10.0, float(target_secs))
@@ -1199,7 +1241,12 @@ def make_plan(folder: Path, srcs: list[str], target_secs: float, prompt: str = "
         return plan
     engine = (engine or "auto").lower()
     plan = None
-    if engine in ("claude", "auto") and (engine == "claude" or claude_bin()):
+    if engine == "claude":
+        ok, why = claude_subscription_ok()          # right before the run: logins change
+        if not ok:
+            plan = local_plan(folder, fo, target, cfg, "")
+            plan.warnings.insert(0, f"Smart needs this server's Claude subscription login ({why}); used Quick instead")
+    if engine == "claude" and plan is None:
         try:
             plan = claude_plan(folder, fo, target, cfg, prompt, progress, cancel, model)
         except Cancelled:
@@ -1237,7 +1284,7 @@ def apply_plan(p, plan: Plan, keep_intro: bool = True) -> list[str]:
             s = Segment(kind="title", id=fresh(), text=pc.text, subtitle=pc.subtitle, duration=max(0.5, float(pc.duration)),
                         note=pc.note)
         else:
-            if not pc.src or pc.out - pc.in_ <= 0:
+            if not pc.src or pc.out - pc.in_ <= 0 or not p.resolve(pc.src).exists():
                 continue
             s = Segment(kind="clip", id=fresh(), src=pc.src, in_=round(pc.in_, 3), out=round(pc.out, 3),
                         speed=float(pc.speed or 1.0), mute=bool(pc.mute), note=pc.note)
