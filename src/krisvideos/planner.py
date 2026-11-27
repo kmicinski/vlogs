@@ -52,6 +52,7 @@ SPEED_CURVE = ((8, 1.0), (20, 2.0), (60, 5.0), (300, 16.0), (3600, 60.0), (14400
 MAX_SPEED = 1000.0
 MIN_CLIP = 1.5          # s: shorter files are accidents
 MIN_WORK = 2.0          # s: a shorter stretch of work between cuts is not worth a piece
+MIN_SCENE = 20.0        # s: a change of view only splits work into pieces at least this long
 MIN_OUT = 1.2           # s on screen: a piece that would flash by quicker is left out
 WORD_JOIN = 1.5         # s: words closer than this are one utterance
 TALK_JOIN = 4.0         # s: utterances closer than this stay one talk piece (the pause plays)
@@ -60,8 +61,10 @@ TALK_MIN_WORDS = 4      # fewer words ("Good job.") is incidental: it stays part
 TALK_PAD = (0.35, 0.6)  # s before the first / after the last word (Whisper edges are a little tight)
 DARK = 0.06             # mean luma: a pocket or a lens cap
 HANDHELD_MOTION = 0.06  # median frame difference of a piece: the camera is moving, not just him
-SAME_VIEW = 0.7         # ai.similar() of two scenes' signatures: at least this = the same spot (no cut)
-SAME_PLACE = 0.55       # ...of two pieces' signatures: at least this = may be one activity
+SAME_VIEW = 0.2         # ai.similar() of two neighbouring scenes below this = the camera moved (him walking close
+                        # past the lens drops it to ~0.25, so only a real change of view cuts)
+SAME_PLACE = 0.25       # ...of two pieces: below this = another place, a new activity (same shop ~0.35–0.85, driveway vs
+                        # garage ~0.1)
 SESSION_GAP = 600.0     # s between clips that can still be one activity
 SCENE_LUMA_JUMP = 0.12  # a brightness change this big (smoothed) = the camera moved to another spot
 REVEAL = 1.5            # first/last piece of an activity: this much slower (and worth more) than its middle
@@ -399,7 +402,11 @@ def clip_cands(src: str, a: dict | None, shot: dt.datetime | None, duration: flo
     rest = _subtract([(0.0, dur)], [(t0, t1) for t0, t1, _ in talks] + empty + dark)
     cuts = _scene_cuts(a, rs)
     for r0, r1 in rest:
-        bounds = [r0] + [x for x in cuts if r0 + MIN_WORK < x < r1 - MIN_WORK] + [r1]
+        bounds = [r0]
+        for x in cuts:              # a view change splits only between two stretches worth a piece each
+            if x - bounds[-1] >= MIN_SCENE and r1 - x >= MIN_SCENE:
+                bounds.append(x)
+        bounds.append(r1)
         for b0, b1 in zip(bounds, bounds[1:]):
             if b1 - b0 < MIN_WORK:
                 continue
