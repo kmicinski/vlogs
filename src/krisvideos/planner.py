@@ -1188,6 +1188,12 @@ def _repair(raw: dict, fo: _Footage, cands: list[Cand], target: float) -> tuple[
         clean.append((c, note))
     note_of = {id(c): n for c, n in clean}
     cs = [c for c, _ in clean]
+    # Claude picks good moments but sometimes squeezes them into flashes: slow such a piece down (never below 1×,
+    # speeds stay on the nice ladder) until it lasts MIN_OUT on screen rather than losing the moment
+    for c in cs:
+        if not c.fixed and c.length / c.base < MIN_OUT:
+            want = max(1.0, c.length / MIN_OUT)
+            c.base = max([v for v in NICE_SPEEDS if v <= want] or [1.0])
     total = sum(c.length / c.base for c in cs) + sum(p.duration for _, p in titles)
     comp, kept = 1.0, cs
     if not (0.9 * target <= total <= 1.1 * target):
