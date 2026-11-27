@@ -590,3 +590,54 @@ def remove_many(p: Project, ids: list[str]) -> int:
     p.timeline = [s for s in p.timeline if s.id not in want]
     p.voiceovers = [v for v in p.voiceovers if v.id not in want]
     return n0 - len(p.timeline) - len(p.voiceovers)
+
+
+# ------------------------------------------------------------------ narration punch-in (narration mode)
+def layer_span(v: Voiceover, file_duration: float | None) -> tuple[float, float] | None:
+    """Where an audio layer plays on the timeline: (start, end), or None when its file's length is unknown."""
+    end = v.src_out if v.src_out is not None else file_duration
+    if end is None:
+        return None
+    return v.at, v.at + max(0.0, end - v.src_in) / (v.speed or 1.0)
+
+
+def punch_in(p: Project, a: float, b: float, keep: str = "", file_duration=lambda rel: None) -> dict:
+    """A narration take recorded over timeline [a, b] replaces the narration that was there: every other
+    narration layer (`kind: voice`; a clip's unlinked sound is never touched) that overlaps the stretch is
+    trimmed to end at `a`, to start at `b` (its file advanced to match), split in two around it
+    (`split_voiceover`), or removed when nothing (or only a sliver < MIN_PIECE) is left outside it.
+    `keep` is the new take's own id; `file_duration(rel)` gives a file's length for layers that play to
+    the end of their file. Returns {removed: [ids], trimmed: [ids], split: [[id, new_id]], seconds}."""
+    out: dict = {"removed": [], "trimmed": [], "split": [], "seconds": 0.0}
+    if b - a <= 1e-3:
+        return out
+    for v in list(p.voiceovers):
+        if v.kind != "voice" or v.id == keep:
+            continue
+        fd = file_duration(v.file)
+        span = layer_span(v, fd)
+        if span is None:
+            continue
+        v0, v1 = span
+        if v1 <= a + 1e-3 or v0 >= b - 1e-3:
+            continue                                          # no overlap
+        out["seconds"] += min(v1, b) - max(v0, a)
+        left, right = a - v0, v1 - b                          # what survives on either side
+        spd = v.speed or 1.0
+        if left <= MIN_PIECE and right <= MIN_PIECE:
+            p.voiceovers = [x for x in p.voiceovers if x.id != v.id]
+            out["removed"].append(v.id)
+        elif left > MIN_PIECE and right > MIN_PIECE:          # the take sits inside it: two pieces around it
+            v2 = split_voiceover(p, v, b, fd)
+            v.src_out = round(v.src_in + left * spd, 3)
+            out["split"].append([v.id, v2.id])
+        elif left > MIN_PIECE:                                # it ran on into the take: it now ends where the take starts
+            v.src_out = round(v.src_in + left * spd, 3)
+            out["trimmed"].append(v.id)
+        else:                                                 # it started inside the take: it now starts where the take ends
+            v.src_in = round(v.src_in + (b - v0) * spd, 3)
+            v.at = round(b, 3)
+            out["trimmed"].append(v.id)
+    p.voiceovers.sort(key=lambda x: x.at)
+    out["seconds"] = round(out["seconds"], 3)
+    return out

@@ -1121,9 +1121,14 @@ def create_app(cfg: Config) -> FastAPI:
                 print(f"[record] inset stream of {m['id']} could not be converted: {e}")
         p = load(p.name)
         marks = sorted(max(0.0, float(t)) for t in m.get("markers") or [])
+        punched = None
         if m["kind"] == "voiceover":
             at0 = max(0.0, float(m.get("at") or 0))
             new_id = p.add_voiceover(rel, at0, mic=str(m.get("mic") or "")).id
+            if m.get("punch"):   # narration mode: the take replaces what was narrated under it (same commit = one undo step)
+                fd = file_duration(p, rel)
+                if fd:
+                    punched = edits.punch_in(p, at0, at0 + fd, keep=new_id, file_duration=lambda r: file_duration(p, r))
             if marks:   # markers dropped while narrating go on the clips that were playing at the time
                 try:
                     layout = render.compute_layout(p)
@@ -1172,7 +1177,10 @@ def create_app(cfg: Config) -> FastAPI:
         part.unlink(missing_ok=True)
         ppart.unlink(missing_ok=True)
         (rec_dir(p) / f"{m['id']}.json").unlink(missing_ok=True)
-        return {"added": rel, "id": new_id, "markers": len(marks), "project": project_json(p)}
+        out = {"added": rel, "id": new_id, "markers": len(marks), "project": project_json(p)}
+        if m["kind"] == "voiceover" and m.get("punch"):
+            out["punched"] = punched
+        return out
 
     @app.post("/api/projects/{name}/record/start")
     def record_start(name: str, body: dict):
@@ -1183,7 +1191,8 @@ def create_app(cfg: Config) -> FastAPI:
              "add": bool(body.get("add", True)), "mime": mime, "ext": "mp4" if "mp4" in mime else "webm",
              "started": dt.datetime.now().isoformat(timespec="seconds"), "bytes": 0, "seq": 0, "markers": [],
              "name": str(body.get("name") or ""), "box": body.get("box") or None, "mic": str(body.get("mic") or "")[:80],
-             "cam": str(body.get("cam") or "")[:80]}     # the camera's device label, kept on the clip like a mic name
+             "cam": str(body.get("cam") or "")[:80],     # the camera's device label, kept on the clip like a mic name
+             "punch": bool(body.get("punch"))}           # narration mode: the take replaces the narration under it
         (rec_dir(p) / f"{rid}.part").write_bytes(b"")
         pb = body.get("pip")
         if isinstance(pb, dict):      # a second stream (the camera over a screen recording, or the other way round)
@@ -1362,6 +1371,70 @@ def create_app(cfg: Config) -> FastAPI:
             raise HTTPException(400, str(e))
         commit(p)
         return project_json(p) | {"new_id": v2.id}
+
+    # ---- narration mode (web/narrate.js): fit timelapses to the words over them, captions from the narration
+    @app.get("/api/projects/{name}/narration/fit")
+    def narration_fit_get(name: str):
+        from . import narration
+        p = load(name)
+        return {"suggestions": narration.fit_suggestions(p, lambda r: file_duration(p, r))}
+
+    @app.post("/api/projects/{name}/narration/fit")
+    def narration_fit(name: str, body: dict):
+        """Slow the timelapses whose narration runs past their end (all suggested, or `ids`): one undo step."""
+        from . import narration
+        p = load(name)
+        ids = body.get("ids")
+        done = narration.apply_fit(p, list(ids) if ids else None, lambda r: file_duration(p, r))
+        if done and p.extra.get("narration_captions"):
+            # burned-in captions follow the words: move the layers with their frames now, then lay the captions again
+            # (the words are cached, so no transcription) — all in this one commit
+            try:
+                edits.follow_content(Project.from_dict(yaml.safe_load(p.extra["__before"]) or {}, p.folder), p)
+                narration.burn_captions(p, narration.cues(narration.timeline_words(p, cfg, lambda r: file_duration(p, r))))
+            except Exception as e:
+                print(f"[narration] captions not moved: {e}")
+        commit(p)
+        return project_json(p) | {"fitted": done}
+
+    def captions_srt_path(p: Project) -> Path:
+        return p.out_dir / (Path(p.output_filename()).stem + ".srt")
+
+    @app.post("/api/projects/{name}/narration/captions")
+    def narration_captions(name: str, body: dict):
+        """Transcribe the narration (local Whisper, cached per take) into caption cues: an .srt beside the export,
+        and with `burn: true` caption overlays on the clips (replacing the ones made last time)."""
+        from . import narration
+        p = load(name)
+        try:
+            words = narration.timeline_words(p, cfg, lambda r: file_duration(p, r))
+        except Exception as e:
+            raise HTTPException(500, f"transcription failed: {e}")
+        cs = narration.cues(words)
+        p.out_dir.mkdir(parents=True, exist_ok=True)
+        captions_srt_path(p).write_text(narration.srt(cs))
+        burned = 0
+        if body.get("burn"):
+            burned = narration.burn_captions(p, cs)
+            commit(p)
+        return {"cues": cs, "words": len(words), "burned": burned, "srt_url": f"/api/projects/{p.name}/narration/captions.srt",
+                "project": project_json(p)}
+
+    @app.get("/api/projects/{name}/narration/captions.srt")
+    def narration_captions_srt(name: str):
+        p = load(name)
+        f = captions_srt_path(p)
+        if not f.exists():
+            raise HTTPException(404, "no captions yet")
+        return FileResponse(f, media_type="application/x-subrip", filename=f.name)
+
+    @app.delete("/api/projects/{name}/narration/captions")
+    def narration_captions_off(name: str):
+        from . import narration
+        p = load(name)
+        n = narration.unburn_captions(p)
+        commit(p)
+        return project_json(p) | {"removed": n}
 
     def music_rel(p: Project, file: str) -> str:
         """A song as a project-relative path: 'intro' is the configured intro song, a path inside the

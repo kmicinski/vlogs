@@ -17,6 +17,9 @@ let P = null, sel = null, selVo = null, selSting = null, selImg = null, selMusic
 const SELS = new Set();   // every selected id: clips (sN) and sounds on A2 / narration (vN); `sel` / `selVo` are the primary ones
 let T = 0, playing = false, job = null, pollTimer = null, lastYaml = '';
 const clock = { t0: 0, wall: 0 };
+// narration mode (narrate.js) steers the live player: noVoice = narration layers stay silent while a take records
+// over them, duck = clip sound ducked as if narration played, forceLive = never switch to the rendered preview
+const LIVE = { noVoice: false, duck: false, forceLive: false };
 
 // ================================================================== helpers
 async function api(method, url, body, raw = false) {
@@ -202,7 +205,7 @@ const AUD = (() => {
     let voActive = false, anyVoDuck = false;
     for (const { v, el } of vos) {
       const spd = v.speed || 1;      // narration or a clip's sound unlinked from its picture: the part of its file from `in`, at its speed
-      const active = t >= v.at && t < v.at + (v.duration || 0) && spd <= 16;
+      const active = t >= v.at && t < v.at + (v.duration || 0) && spd <= 16 && !(LIVE.noVoice && v.kind !== 'clip');
       if (active) { voActive = true; if (v.duck_clips) anyVoDuck = true; }
       const want = (v.in || 0) + (t - v.at) * spd;
       if (play && active) {
@@ -228,7 +231,7 @@ const AUD = (() => {
       if (play) { const want = (t + (P.music.start || 0)); if (music.paused || (music.duration && Math.abs(((music.currentTime - want) % music.duration)) > 0.5)) { try { music.currentTime = music.duration ? want % music.duration : want; } catch { } music.play().catch(() => { }); } }
       else if (!music.paused) music.pause();
     }
-    return { clip: anyVoDuck ? 0.35 : 1 };
+    return { clip: anyVoDuck || LIVE.duck ? 0.35 : 1 };
   }
   function pause() { if (music) music.pause(); vos.forEach(x => x.el.pause()); stings.forEach(x => x.el.pause()); }
   return { reset, projectChanged, sync, pause };
@@ -240,7 +243,7 @@ const VP = (() => {
   cards.forEach(c => c.classList.add('tcard'));
   const owner = new Map();   // element -> segment id it currently shows
   let rendered = false;
-  const useRendered = () => !!(P && P.preview && !P.preview.stale);
+  const useRendered = () => !LIVE.forceLive && !!(P && P.preview && !P.preview.stale);
   const setSrc = (v, url) => { if (v.dataset.url !== url) { v.dataset.url = url; v.src = url; v.load(); } };
   // channel routing for one-sided takes (a mic on the right channel only): the element plays through Web
   // Audio and the chosen channel is copied to both ears, like render.py's pan filter. An element is hooked
@@ -1511,6 +1514,7 @@ $('#addBtn').onclick = e => popover(e.currentTarget, [
   { label: 'Record camera…', k: 'R', fn: () => openRecorder('clip') },
   { label: 'Record screen (+ camera)…', fn: () => openRecorder('screen') },
   { label: 'Record voiceover…', fn: () => openRecorder('voiceover') },
+  { label: 'Narrate the whole vlog…', k: 'N', fn: () => openNarrate() },
   '-',
   { label: 'Title card', fn: addTitleSheet },
   { label: 'Picture over the video…', k: '⌘V pastes', fn: () => pickImages() },
@@ -2385,7 +2389,7 @@ async function newProjectSheet() {
 }
 $('#helpBtn').onclick = showHelp;
 function showHelp() {
-  const rows = [['space', 'play / pause'], ['I / O', 'mark in / out at the playhead'], ['X', 'mark the whole clip under the playhead'], ['⌫', 'cut out the marked part (no marks: delete the selected segment)'], ['K', 'keep only the marked part of the clip(s)'], ['S', 'split at the playhead (also C, ⌘K)'], ['Q / W', 'trim the clip\'s start / end to the playhead'], ['T', 'cut to a title card here'], ['← →', 'step one frame (⇧ for a second)'], ['↑ ↓', 'select previous / next segment (⇧ extends the selection)'], ['⇧-click / ⌘-click', 'select a range of clips / add or take out one (groups come along)'], ['⌘A', 'select every clip'], ['⌘G / ⇧⌘G', 'group the selected clips so they select and move together / ungroup'], ['⌘L', 'unlink a clip\'s sound from its picture (it gets its own block on A2) / link it back'], ['[ ]', 'move the selected segment(s)'], ['R', 'record (Space during a recording drops a marker)'], ['M', 'add / remove a marker at the playhead'], [', .', 'jump to the previous / next marker'], ['⌘V', 'paste a picture over the video at the playhead'], ['⌘Z / ⇧⌘Z', 'undo / redo'], ['⌘+ ⌘− ⌘0', 'zoom the timeline / fit'], ['esc', 'clear the marks / deselect / close'], ['F', 'fullscreen player'], ['⌘⏎', 'render preview'], ['⇧⌘⏎', 'export'], ['⌘N', 'new vlog']];
+  const rows = [['space', 'play / pause'], ['I / O', 'mark in / out at the playhead'], ['X', 'mark the whole clip under the playhead'], ['⌫', 'cut out the marked part (no marks: delete the selected segment)'], ['K', 'keep only the marked part of the clip(s)'], ['S', 'split at the playhead (also C, ⌘K)'], ['Q / W', 'trim the clip\'s start / end to the playhead'], ['T', 'cut to a title card here'], ['← →', 'step one frame (⇧ for a second)'], ['↑ ↓', 'select previous / next segment (⇧ extends the selection)'], ['⇧-click / ⌘-click', 'select a range of clips / add or take out one (groups come along)'], ['⌘A', 'select every clip'], ['⌘G / ⇧⌘G', 'group the selected clips so they select and move together / ungroup'], ['⌘L', 'unlink a clip\'s sound from its picture (it gets its own block on A2) / link it back'], ['[ ]', 'move the selected segment(s)'], ['R', 'record (Space during a recording drops a marker)'], ['N', 'narrate: the voiceover booth (Space records / pauses, ← → segments, R redoes a segment)'], ['M', 'add / remove a marker at the playhead'], [', .', 'jump to the previous / next marker'], ['⌘V', 'paste a picture over the video at the playhead'], ['⌘Z / ⇧⌘Z', 'undo / redo'], ['⌘+ ⌘− ⌘0', 'zoom the timeline / fit'], ['esc', 'clear the marks / deselect / close'], ['F', 'fullscreen player'], ['⌘⏎', 'render preview'], ['⇧⌘⏎', 'export'], ['⌘N', 'new vlog']];
   sheet(`<h2>Keyboard</h2><div class="kbd-grid">${rows.map(([k, d]) => `<kbd>${k}</kbd><span>${d}</span>`).join('')}</div><p class="muted" style="margin-top:14px">Click the ruler to jump there (the faint red line shows where a click lands); drag the red playhead, or drag on the ruler while paused, to scrub — while playing, the playhead only moves when you let go. Shift-drag the ruler to mark a range and drag its edges to adjust it. Double-click a clip to re-trim it against the whole source. Pictures over the video sit on the pink lane above the clips: drag them to move, drag their ends to change how long they show, and drag them on the video to place them (corners resize). Drag the blue handles on a selected clip to trim, drag blocks to reorder. Music lives on the orange lane, anchored to the clips: splitting a clip keeps the song playing over both halves; select the music and use <b>✂ Split at playhead</b> to make pieces you can fade or delete on their own. <b>Log / Linear</b> switches how wide clips are drawn; ⌘-scroll zooms.</p><div class="foot"><button class="pill" data-close>Close</button></div>`);
 }
 
@@ -2754,6 +2758,7 @@ document.addEventListener('keydown', e => {
     case 't': ctxActions.title(); break;
     case 'r': openRecorder('clip'); break;
     case 'p': openPicker(); break;
+    case 'n': if (typeof openNarrate === 'function') openNarrate(); break;
     case 'f': { const c = $('#canvas'); document.fullscreenElement ? document.exitFullscreen() : c.requestFullscreen && c.requestFullscreen(); break; }
     case '?': showHelp(); break;
     case 'Backspace': case 'Delete': e.preventDefault(); if (markRange()) cutRange(); else if (SELS.size > 1) removeSel(); else if (s) $('#segDelete').click(); else if (selImg) deleteImage(selImg); else if (selVo) $('#voDel').click(); else if (selSting) $('#stDel').click(); break;
