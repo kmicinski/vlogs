@@ -57,6 +57,9 @@ MIN_OUT = 1.2           # s on screen: a piece that would flash by quicker is le
 WORD_JOIN = 1.5         # s: words closer than this are one utterance
 TALK_JOIN = 4.0         # s: utterances closer than this stay one talk piece (the pause plays)
 TALK_MAX = 45.0         # s: a longer conversation is split (at a pause) into pieces that can be dropped one by one
+TALK_AROUND = 60.0      # s either side of a talk piece looked at for `chatter`
+LONG_TALK = 90.0        # s of talk with hardly a pause: a conversation, a podcast or the TV more than him talking to
+                        # the camera, so it is kept only when there is room (lowest talk value)
 TALK_MIN_WORDS = 4      # fewer words ("Good job.") is incidental: it stays part of the work around it
 TALK_PAD = (0.35, 0.6)  # s before the first / after the last word (Whisper edges are a little tight)
 DARK = 0.06             # mean luma: a pocket or a lens cap
@@ -69,7 +72,7 @@ SESSION_GAP = 600.0     # s between clips that can still be one activity
 SCENE_LUMA_JUMP = 0.12  # a brightness change this big (smoothed) = the camera moved to another spot
 REVEAL = 1.5            # first/last piece of an activity: this much slower (and worth more) than its middle
 SPLIT_LONG = 300.0      # s: a single piece longer than this gets its own start / middle / finish
-TALK_SHARE_MAX = 0.6    # talk beyond this share of the target is thinned (lowest value first) before work is
+TALK_SHARE_MAX = 0.4    # talk beyond this share of the target is thinned (lowest value first) before work is
 C_MIN, C_MAX = 0.3, 6.0  # compression range: never slower than ~1/3 of the natural speed (an hour of
                         # painting doesn't become 10 minutes of it), at most 6× faster before pieces are dropped
 OVERSHOOT = 0.03        # aim at most this far over the target ("going over a bit is fine")
@@ -197,6 +200,8 @@ class Cand:
     base: float = 1.0               # natural speed
     k: float = 1.0                  # how strongly the global compression applies (short activities resist)
     value: float = 1.0
+    long_talk: bool = False         # part of a long unbroken stretch of talk (LONG_TALK)
+    chatter: float = 0.0            # talk: share of the surrounding ±TALK_AROUND s that is speech too
     fixed: bool = False             # talk: always 1×, never compressed
     sig: str | None = None          # ai.sig_at at its middle (what the picture looks like), when the analysis has it
 
@@ -398,6 +403,22 @@ def clip_cands(src: str, a: dict | None, shot: dt.datetime | None, duration: flo
         if c.luma < DARK and c.people == 0:
             continue                      # talking in the pocket: nothing to see (the narration covers it)
         out.append(c)
+    # how much talking surrounds each talk piece: a remark to the camera in the middle of work stands out
+    # (chatter ~0.1), a podcast, the TV or a long conversation is wall-to-wall words (~0.5+)
+    for c in out:
+        w0, w1 = max(0.0, c.in_ - TALK_AROUND), min(dur, c.out + TALK_AROUND)
+        said = sum(max(0.0, min(w[1], w1) - max(w[0], w0)) for w in words)
+        c.chatter = said / max(1.0, w1 - w0)
+    # long unbroken talk (pieces ≤ TALK_JOIN apart for more than LONG_TALK seconds)
+    run: list[Cand] = []
+    for c in out + [None]:
+        if c is not None and run and c.in_ - run[-1].out <= TALK_JOIN:
+            run.append(c)
+            continue
+        if run and run[-1].out - run[0].in_ > LONG_TALK:
+            for x in run:
+                x.long_talk = True
+        run = [c] if c is not None else []
     # work: what is left once talk, empty and dark stretches are out, split where the camera moved
     rest = _subtract([(0.0, dur)], [(t0, t1) for t0, t1, _ in talks] + empty + dark)
     cuts = _scene_cuts(a, rs)
@@ -476,9 +497,12 @@ def _sessions(cands: list[Cand], zone) -> None:
     for c in cands:
         if c.role == "talk":
             c.base, c.k = 1.0, 0.0
+            # a remark that stands out from silent work is worth most; then in frame; then how much is said
+            c.value = 6.0 + 6.0 * max(0.0, 1.0 - 2.0 * c.chatter) + 2.0 * c.people + min(c.words, 40) / 10
+            if c.long_talk:
+                c.value = 2.5
         elif c.role == "broll":
             c.base, c.k = 1.0, 0.0
-            c.value = 6.0 + min(c.words, 80) / 8 + 3.0 * c.people
 
 
 def _split_long(cands: list[Cand]) -> list[Cand]:
@@ -612,7 +636,8 @@ def _quote(said: str, n: int = 9) -> str:
 
 def _local_note(c: Cand, speed: float) -> str:
     if c.role == "talk":
-        who = "Talking, in frame" if c.people >= 0.5 else "Talking, off camera"
+        who = ("Long talk (a conversation, or the radio/TV?)" if c.long_talk else
+               "Talking, in frame" if c.people >= 0.5 else "Talking, off camera")
         return f'{who}: "{_quote(c.said)}"'
     if c.role == "broll":
         return "A look around (nobody in frame)"
@@ -926,7 +951,8 @@ def footage_log(fo: _Footage, cands: list[Cand], sheets: dict[str, str]) -> str:
         if not cs:
             lines.append("  (nothing usable found: empty, dark or too short)")
         for c in sorted(cs, key=lambda c: c.in_):
-            extra = (f' "{c.said[:400]}"' if c.role == "talk" else
+            extra = ((" [long unbroken talk: a conversation, or a podcast/TV in the background?]" if c.long_talk else "")
+                     + f' "{c.said[:400]}"' if c.role == "talk" else
                      f" activity #{c.session} ({c.pos}), {c.people:.0%} with someone in frame, "
                      f"{'handheld' if c.handheld else 'steady'}, natural speed {snap_speed(c.base):g}×")
             lines.append(f"  {c.id} {c.role} {c.in_:.1f}–{c.out:.1f} s ({_mmss(c.length)}){extra}")
