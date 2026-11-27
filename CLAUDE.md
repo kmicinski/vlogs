@@ -2,6 +2,15 @@
 
 Daily-vlog editor. Python + ffmpeg core, FastAPI/vanilla-JS GUI, `vlog` CLI. See README.md.
 
+## The weekly workflow (2026-11-27) and the money rule
+Kris's normal path: **New vlog → This week's footage** → the week picker (clips other vlogs used start unpicked)
+→ **F / ✦ Make first pass** (length, optional "focus on / skip") → download + local analysis + plan + apply +
+preview render in one job → **N** narrate in the booth → Export. Sections below: picker/chrono/ai, First pass
+(planner.py), Narration mode.
+**Never spend money.** No paid API, ever: the Smart planner runs headless `claude` on Kris's claude.ai subscription
+only (`planner.claude_subscription_ok`, `_clean_env` strips API keys / cloud credentials); the default engine is
+Quick (local, free); `engine="auto"` means local. Don't add anything that calls a pay-per-use API.
+
 ## How to help Kris edit a vlog
 The user wants to say things like "cut to a title card 'Lunch' at 0:32" or "mute the second clip
 and speed it up" and have it happen. Do it by editing the project's `project.yaml` directly (the
