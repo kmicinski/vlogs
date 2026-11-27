@@ -204,13 +204,38 @@ def _hdr_chain(mode: str, fit_w: int, fit_h: int) -> str:
     return ""
 
 
-def _hwdec(info: MediaInfo, hdr_mode: str, want_v: bool = True) -> list[str]:
-    """Decode an HDR HEVC file on the VideoToolbox hardware when its tone-map runs there too: the 10-bit
-    software decode was the biggest CPU cost of a B-roll shard (23% faster measured). The software HDR
-    fallback (hdr_mode "sw") decodes in software as well."""
-    if want_v and hdr_mode == "vt" and info.hdr and (info.codec or "").lower() in ("hevc", "h265"):
-        return hw.hwdec_args()
-    return []
+_no_gpu_decode = threading.local()     # set while a plan is rebuilt after the GPU could not take its decoders
+_cpu_only = threading.Event()          # set while a whole render is redone on the CPU (its shards run on other threads)
+GPU_DECODE_ERRORS = ("CUDA_ERROR", "No device available for decoder", "Hardware device setup failed",
+                     "Failed setup for format cuda", "cuCtxCreate")
+KEYFRAMES_ONLY_MARGIN = 1.25   # decode keyframes only when the output wants a frame at most every 1/1.25 GOPs
+
+
+def _hwdec(info: MediaInfo, hdr_mode: str, want_v: bool = True, speed: float = 1.0, path: Path | None = None,
+           fps: float = 30.0) -> list[str]:
+    """Input options that make decoding a clip cheap.
+    Mac: an HDR HEVC file decodes on VideoToolbox when its tone-map runs there too (the 10-bit software decode was
+    the biggest CPU cost of a B-roll shard; the software HDR fallback "sw" decodes in software as well).
+    Linux with an NVIDIA GPU: H.264/HEVC/AV1/VP9 decode on NVDEC (keyframes of a 24-min HEVC clip: 74 s on the CPU,
+    3.6 s on the 3050; ffmpeg falls back to software by itself when the GPU can't take a stream).
+    Both: a timelapse fast enough that the output needs a frame less often than the source has keyframes (an
+    iPhone writes one every ~0.93 s; 60x at 30 fps wants one every 2 s) decodes the keyframes only, instead of
+    every frame of an hour of footage. The frame grid (_grid_chain) clones and drops as usual."""
+    if not want_v:
+        return []
+    out: list[str] = []
+    codec = (info.codec or "").lower()
+    if hw.IS_MAC:
+        if hdr_mode == "vt" and info.hdr and codec in ("hevc", "h265"):
+            out += hw.hwdec_args()
+    elif codec in ("h264", "hevc", "h265", "av1", "vp9") and hw.encoder() == "nvenc" \
+            and not getattr(_no_gpu_decode, "on", False) and not _cpu_only.is_set():
+        out += ["-hwaccel", "cuda"]
+    if speed > 1 and path is not None:
+        gop = hw.keyframe_interval(path)
+        if gop and speed / fps >= gop * KEYFRAMES_ONLY_MARGIN:
+            out += ["-skip_frame", "nokey"]
+    return out
 def lens_params(override, cam: str, lenses: list) -> tuple[float, float] | None:
     """The (k1, k2) barrel-distortion correction for a picture: the clip's own setting (a tuple), nothing
     for "off", else the config `lenses` entry matching the camera label it was recorded with."""
@@ -494,7 +519,7 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = hw.DEFAULT_HDR_M
             seek_at, back = _lead_in(pl.src_in, info, FPS / s.speed) if want_v else (pl.src_in, 0.0)
             seek = ["-ss", f"{seek_at:.3f}"] if seek_at > 0 else []
             src_len = (pl.src_out - pl.src_in) + 0.25 * s.speed
-            k = add_input(only + _hwdec(info, hdr_mode, want_v) + seek + ["-t", f"{src_len + back:.3f}", "-i", str(src)])
+            k = add_input(only + _hwdec(info, hdr_mode, want_v, s.speed, src, FPS) + seek + ["-t", f"{src_len + back:.3f}", "-i", str(src)])
             vchain = _grid_chain(FPS, s.speed, back, src_len)
             if s.speed != 1.0:
                 vchain.append(f"setpts=PTS/{s.speed:.6g}")
@@ -540,7 +565,7 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = hw.DEFAULT_HDR_M
                 pseek, pback = _lead_in(max(0.0, pin), pinfo, FPS / rate) if want_v else (max(0.0, pin), 0.0)     # lead-in, as for the clip above
                 seek = ["-ss", f"{pseek:.3f}"] if pseek > 0 else []
                 psrc_len = (pl.src_out - pl.src_in) * (pip.speed or 1.0) + max(0.0, -pin) + 0.5
-                kp = add_input(only + _hwdec(pinfo, hdr_mode, want_v) + seek + ["-t", f"{psrc_len + pback:.3f}", "-i", str(ppath)])
+                kp = add_input(only + _hwdec(pinfo, hdr_mode, want_v, rate, ppath, FPS) + seek + ["-t", f"{psrc_len + pback:.3f}", "-i", str(ppath)])
                 # where (in output seconds from the clip's start) the inset's footage runs out; past that
                 # it dissolves away over PIP_FADE and the clip shows again
                 pend = (pinfo.duration - pin) / rate if pinfo.duration and rate > 0 else dur
@@ -944,6 +969,15 @@ def _run_with_hdr_fallback(p: Project, plan: Plan, infos, progress, cancel, buil
     except RenderError as e:
         if "cancelled" in str(e):
             raise
+        if any(k in str(e) for k in GPU_DECODE_ERRORS) and "-hwaccel" in plan.cmd and "cuda" in plan.cmd:
+            # the GPU had no room for this run's decoders (other work holds its memory): decode on the CPU
+            _no_gpu_decode.on = True
+            try:
+                plan = build(plan.hdr_mode)
+                plan.warnings.append("the GPU was busy; decoded on the CPU")
+                return _run_with_hdr_fallback(p, plan, infos, progress, cancel, build)
+            finally:
+                _no_gpu_decode.on = False
         if plan.hdr_mode in ("vt", "zs") and any(i.hdr for i in infos.values()):
             failed = plan.hdr_mode
             plan = build("sw")
@@ -1170,13 +1204,20 @@ def render(p: Project, mode: str = "final", progress=None, cancel=None, hdr_mode
     except RenderError as e:
         # the GPU refused an encode (all its sessions taken, e.g. by Plex): do the export again on the CPU
         # rather than stitch shards from two different encoders
-        if "cancelled" in str(e) or hw.encoder() != "nvenc" or not any(k in str(e) for k in ("nvenc", "NVENC", "Could not open encoder", "OpenEncodeSession")):
+        gpu = ("nvenc", "NVENC", "Could not open encoder", "OpenEncodeSession") + GPU_DECODE_ERRORS
+        if "cancelled" in str(e) or hw.IS_MAC or not any(k in str(e) for k in gpu):
             raise
         if status:
-            status("the GPU encoder is busy; rendering on the CPU…")
-        with hw.software_encoding():
-            plan = _render_encode(p, mode, progress, cancel, hdr_mode, status, workers, infos)
-        plan.warnings.append("NVENC was unavailable; rendered with libx264")
+            status("the GPU is busy; rendering on the CPU…")
+        # the GPU refused an encode or a decode (its sessions or memory are taken, e.g. by Plex, Immich's models,
+        # an analysis): do the whole export on the CPU rather than stitch shards from two different encoders
+        _cpu_only.set()
+        try:
+            with hw.software_encoding():
+                plan = _render_encode(p, mode, progress, cancel, hdr_mode, status, workers, infos)
+        finally:
+            _cpu_only.clear()
+        plan.warnings.append("the GPU was busy; rendered on the CPU")
         return plan
 
 

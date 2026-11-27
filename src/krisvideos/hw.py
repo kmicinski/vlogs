@@ -151,6 +151,36 @@ def keyframe_decode_args() -> list[str]:
     return ["-hwaccel", "videotoolbox"] if IS_MAC else ["-hwaccel", "cuda"] if encoder() == "nvenc" else []
 
 
+_gop_cache: dict[tuple, float | None] = {}
+
+
+def keyframe_interval(path) -> float | None:
+    """Typical seconds between keyframes (the median gap over the first 30 s), cached per file version; None if
+    unknown. An iPhone writes ~0.93 s; a screen recording or a proxy can go many seconds without one."""
+    from pathlib import Path
+    path = Path(path)
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (str(path), st.st_size, int(st.st_mtime))
+    if key in _gop_cache:
+        return _gop_cache[key]
+    gop = None
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-skip_frame", "nokey", "-select_streams", "v:0",
+                            "-read_intervals", "%+30", "-show_entries", "frame=pts_time", "-of", "csv=p=0", str(path)],
+                           capture_output=True, text=True, timeout=60)
+        ts = sorted(float(x.split(",")[0]) for x in r.stdout.split() if x.split(",")[0] not in ("", "N/A"))
+        gaps = sorted(b - a for a, b in zip(ts, ts[1:]) if b > a)
+        if len(gaps) >= 3:
+            gop = gaps[len(gaps) // 2]
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        gop = None
+    _gop_cache[key] = gop
+    return gop
+
+
 def hdr_chain(mode: str, w: int, h: int) -> list[str]:
     """Filters turning an HDR (HLG / PQ / Dolby Vision) picture into SDR bt709 at w×h."""
     if mode == "vt":
