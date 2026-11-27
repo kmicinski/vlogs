@@ -821,7 +821,6 @@ def _activity_rows(a: dict, window: float) -> list[str]:
             out[-1][1] = r["t1"]
             continue
         out.append([r["t0"], r["t1"], key, r["said"]])
-    from .timeutil import fmt_time
     lines = []
     for t0, t1, (state, mo), said in out:
         desc = state + (f", {mo}" if mo else "")
@@ -865,7 +864,6 @@ def contact_sheets(folder: Path, fo: _Footage, cands: list[Cand], workdir: Path,
     """One JPEG grid of labelled frames per clip (short clips share a sheet); returns src → sheet file name.
     Frames are cached in cache/plan/frames so a re-plan ("make it 8 minutes") does not decode again."""
     from PIL import Image, ImageDraw, ImageFont
-    from .timeutil import fmt_time
     frames_dir = Path(folder) / "cache" / "plan" / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
     sheets_dir = workdir / "sheets"
@@ -937,7 +935,6 @@ def contact_sheets(folder: Path, fo: _Footage, cands: list[Cand], workdir: Path,
 
 def footage_log(fo: _Footage, cands: list[Cand], sheets: dict[str, str]) -> str:
     """The text Claude plans from: per clip its time, length, candidates and an activity table."""
-    from .timeutil import fmt_time
     lines = []
     by_src: dict[str, list[Cand]] = {}
     for c in cands:
@@ -1121,7 +1118,7 @@ def run_claude(workdir: Path, prompt_text: str, schema: dict, model: str = CLAUD
         except ValueError:
             raise RuntimeError("Claude's answer wasn't an edit list")
     out["_meta"] = {"turns": result.get("num_turns"), "ms": result.get("duration_ms"), "reads": reads,
-                    "cost_usd_equiv": result.get("total_cost_usd")}
+                    "model": next(iter(result.get("modelUsage") or {}), "")}   # (no cost: the subscription)
     return out
 
 
@@ -1193,7 +1190,7 @@ def _repair(raw: dict, fo: _Footage, cands: list[Cand], target: float) -> tuple[
     cs = [c for c, _ in clean]
     total = sum(c.length / c.base for c in cs) + sum(p.duration for _, p in titles)
     comp, kept = 1.0, cs
-    if not (0.9 * target <= total <= 1.2 * target):
+    if not (0.9 * target <= total <= 1.1 * target):
         # Claude's arithmetic is off: re-squeeze its choices with the same fitter as the local plan
         for c in cs:
             c.base = c.base if c.fixed else max(1.0, c.base)

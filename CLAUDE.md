@@ -368,14 +368,19 @@ old ones. `--last` re-applies `cache/plan.json` without planning.
   kind clip|title, src, in_/out/speed, `note` = the narrator's teleprompter beat, `mute`, `role` talk|work|broll|day,
   `cand`, `when`); `apply_plan(p, plan, keep_intro)`; `load_plan(folder)`; `plan_text(plan)`.
 - Local engine (deterministic, ~0.1 s for a day): per clip, *talk* = Whisper words grouped into sentences (cut at
-  word edges ± `TALK_PAD`, a dangling fragment after the last full stop dropped, ≥ 4 words), kept at 1×; *work* = the
-  rest minus `ai.empty_spans`, dark runs and (via `ai.scenes` when present, else luma jumps) split where the camera
-  moved; *broll* = a short clip with nobody in it (≤ 4 s). Work is grouped into *activities* (clips ≤ 10 min apart,
-  similar light, same steadiness); the activity's total length sets its speed (`SPEED_CURVE`: 20 s → 2×, 5 min → 16×,
-  1 h → 60×; `snap_speed` to 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 100…), its first/last piece `REVEAL` 1.5× slower;
-  a lone piece > 5 min gets its own start/middle/finish. `fit` bisects one compression factor (0.3–6×, short
-  activities resist via `k`) to hit the target (+3 %), drops the lowest-value pieces only if even 6× is too long,
-  thins talk beyond 60 % of the target, always keeps the best talk. Clips faster than 2.5× are muted.
+  word edges ± `TALK_PAD`, a dangling fragment after the last full stop / before the first one dropped, ≥ 4 words),
+  kept at 1×; worth most when it stands out from silent work (`chatter` = speech share of ±60 s around it), least when
+  it is part of > 90 s of unbroken talk (`long_talk`: on Nov 24 that was a true-crime podcast playing in the shop);
+  *work* = the rest minus `ai.empty_spans` and dark runs, split only at a real change of view (`ai.scenes` neighbours
+  with `ai.similar` < 0.2 and ≥ 20 s each side; him walking past the lens drops similarity to ~0.25; else luma
+  jumps); *broll* = a short clip with nobody in it (≤ 4 s, gone when squeezed hard). Work is grouped into *activities*
+  (≤ 10 min apart, same day, same steadiness, same place = signatures `ai.similar` ≥ 0.25, else similar light); the
+  activity's total length sets its speed (`SPEED_CURVE`: 20 s → 2×, 5 min → 16×, 1 h → 60×; `snap_speed` to 2, 3,
+  4, 6, 8, 12, 16, 24, 32, 48, 64, 100…), its first/last piece `REVEAL` 1.5× slower; a lone piece > 5 min gets its own
+  start/middle/finish. `fit` bisects one compression factor (0.3–6×, short activities resist via `k`) to hit the
+  target (+3 %), thins talk beyond 40 % of the target (lowest value first), drops the lowest-value pieces only if
+  even 6× is too long, always keeps the best talk. Clips faster than 2.5× are muted. Synthetic checks: scratchpad
+  `test_planner.py` (curve, fit, determinism, 100 clips in 0.3 s, never all talk dropped, day cards, sentences).
 - Claude engine ("Smart"): **never spends money**. It runs only with `engine="claude"` (`auto` = local, the CLI
   default is local) and only after `claude_subscription_ok()` → (ok, why) — `claude auth status` JSON must say
   loggedIn, authMethod "claude.ai", apiProvider "firstParty", a subscriptionType — checked right before each run with
@@ -387,7 +392,7 @@ old ones. `--last` re-applies `cache/plan.json` without planning.
   --permission-mode dontAsk --permission-prompts none --strict-mcp-config --json-schema …` with CLAUDE*/ANTHROPIC*
   env (above), 15-min timeout, stream-json progress. `_repair`
   validates (clip exists, times clamped, overlaps trimmed, shooting order) and re-fits with `fit` when its total is
-  outside 0.9–1.2× the target. Any failure → the local plan with a warning. A day (47 clips, 3 h) took 2:40.
+  outside 0.9–1.1× the target. Any failure → the local plan with a warning. A day (47 clips, 3 h) took 2:40.
 - When Kris says "make it 8 minutes" → `vlog firstpass PROJ --minutes 8` (re-plans from the same clips; the local
   engine is instant); "more of the cabinet, less driving" / "skip the errands" → `--prompt "…" --engine claude`;
   "put the last plan back" → `--last`; "undo the first pass" → `vlog undo PROJ`.
