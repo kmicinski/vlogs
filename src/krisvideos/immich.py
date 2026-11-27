@@ -88,6 +88,9 @@ class Immich:
             "size": exif.get("fileSizeInByte"),
             "favorite": a.get("isFavorite", False),
             "city": exif.get("city"),
+            "created_utc": a.get("fileCreatedAt"),          # the true instant (localDateTime is wall time labelled Z)
+            "device": " ".join(x for x in (exif.get("make"), exif.get("model")) if x),
+            "checksum": a.get("checksum"),
         }
 
     # ------------------------------------------------------------ binary

@@ -1489,8 +1489,11 @@ function renderMusicInspector(el, close) {
 }
 
 // ================================================================== add menu / library
+$('#pickBtn').onclick = () => openPicker();
 $('#addBtn').onclick = e => popover(e.currentTarget, [
-  { label: 'From Immich…', fn: () => openLibrary('immich') },
+  { label: "Pick the day's clips…", k: 'P', fn: () => openPicker() },
+  { label: 'Put clips in shooting order', fn: () => guard(async () => { const r = await api('POST', `/api/projects/${P.name}/sort`); setProject(r); toast(r.moved ? 'Clips are in the order they were shot (⌘Z undoes)' : 'Already in shooting order'); }) },
+  { label: 'From Immich (any clip)…', fn: () => openLibrary('immich') },
   { label: 'From files…', fn: () => openLibrary('files') },
   { label: 'Record camera…', k: 'R', fn: () => openRecorder('clip') },
   { label: 'Record screen (+ camera)…', fn: () => openRecorder('screen') },
@@ -1659,7 +1662,7 @@ async function importPaths(paths) {
 async function importImmich(assets) {
   if (!assets.length) return toast('Nothing to add');
   closeSheet(); const trim = trimOnImport();
-  await guard(async () => { const j = await api('POST', `/api/projects/${P.name}/import-immich`, { assets: assets.map(a => ({ id: a.id, filename: a.filename })), add: !trim }); watchJob(j, async done => { await refresh(); if (trim && done.added && done.added.length) openTrimmer(done.added); else toast(`Added ${assets.length} clip(s)`); }); });
+  await guard(async () => { const j = await api('POST', `/api/projects/${P.name}/import-immich`, { assets: assets.map(a => ({ id: a.id, filename: a.filename, created_utc: a.created_utc, device: a.device })), add: !trim }); watchJob(j, async done => { await refresh(); if (trim && done.added && done.added.length) openTrimmer(done.added); else toast(`Added ${assets.length} clip(s)`); }); });
 }
 // whole-window drop of files
 let dragDepth = 0;
@@ -2357,14 +2360,14 @@ async function newProjectSheet() {
   const imm = await api('GET', '/api/immich/status').catch(() => ({ ok: false }));
   sheet(`<h2>New vlog</h2>${field('Date / folder', `<input id="m_n" type="text" value="${today}">`)}${field('Title', `<input id="m_t" type="text" placeholder="${new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}">`)}
     <div class="check"><input type="checkbox" id="m_o" checked><label for="m_o">Start with the intro (masthead → black → date card)</label></div>
-    <div class="check"><input type="checkbox" id="m_i" ${imm.ok ? 'checked' : 'disabled'}><label for="m_i">Add that day's clips from Immich${imm.ok ? '' : ' <span class="muted">(not connected)</span>'}</label></div>
+    <div class="check"><input type="checkbox" id="m_i" ${imm.ok ? 'checked' : 'disabled'}><label for="m_i">Pick that day's clips${imm.ok ? '' : ' <span class="muted">(Immich not connected)</span>'}</label></div>
     <div class="foot"><button class="pill" data-close>Cancel</button><button class="pill primary" id="s_ok">Create</button></div>`);
   $('#s_ok').onclick = () => guard(async () => {
     const trim = trimOnImport();
-    const r = await api('POST', '/api/projects', { name: $('#m_n').value, title: $('#m_t').value || null, opening: $('#m_o').checked, pull_immich: $('#m_i').checked, trim });
+    const pick = $('#m_i') && $('#m_i').checked;
+    const r = await api('POST', '/api/projects', { name: $('#m_n').value, title: $('#m_t').value || null, opening: $('#m_o').checked, pull_immich: false, trim });
     closeSheet(); await loadProjects(r.project.name);
-    if (r.job) watchJob(r.job, async done => { await refresh(); if (trim && done.added && done.added.length) openTrimmer(done.added); else toast('Clips added'); });
-    else if ($('#m_i') && $('#m_i').checked) toast('No videos on that day in Immich');
+    if (pick) openPicker(/^\d{4}-\d\d-\d\d$/.test(r.project.name) ? r.project.name : r.project.date);
   });
 }
 $('#helpBtn').onclick = showHelp;
@@ -2737,6 +2740,7 @@ document.addEventListener('keydown', e => {
     case 'w': ctxActions.trimEnd(); break;
     case 't': ctxActions.title(); break;
     case 'r': openRecorder('clip'); break;
+    case 'p': openPicker(); break;
     case 'f': { const c = $('#canvas'); document.fullscreenElement ? document.exitFullscreen() : c.requestFullscreen && c.requestFullscreen(); break; }
     case '?': showHelp(); break;
     case 'Backspace': case 'Delete': e.preventDefault(); if (markRange()) cutRange(); else if (SELS.size > 1) removeSel(); else if (s) $('#segDelete').click(); else if (selImg) deleteImage(selImg); else if (selVo) $('#voDel').click(); else if (selSting) $('#stDel').click(); break;

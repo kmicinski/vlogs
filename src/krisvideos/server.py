@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import calib, edits, media, render, titles
+from . import ai, calib, chrono, edits, media, render, titles
 from .cli import new_project as make_project, masthead_rel, move_project, sting_rel
 from .edits import title_at
 from .config import Config, clean_lenses, lens_for
@@ -44,12 +44,13 @@ class Job:
         self.output = ""
         self.warnings: list[str] = []
         self.added: list[str] = []          # import jobs: project-relative paths brought in
+        self.removed: list[str] = []        # the day picker: clips it took off the timeline
         self.cancel = threading.Event()
         self.started = time.time()
 
     def to_dict(self):
         return {k: getattr(self, k) for k in ("id", "kind", "project", "status", "progress", "secs", "message",
-                                                 "error", "output", "warnings", "added")} | {"elapsed": round(time.time() - self.started, 1)}
+                                                 "error", "output", "warnings", "added", "removed")} | {"elapsed": round(time.time() - self.started, 1)}
 
 
 JOBS: dict[str, Job] = {}
@@ -746,6 +747,8 @@ def create_app(cfg: Config) -> FastAPI:
                 raise HTTPException(400, f"missing {src}")
             if body.get("at_time") is not None:          # insert at a timeline time (splits a clip there)
                 at = edits.insert_index_at(p, float(body["at_time"]))
+            elif at is None:                              # nowhere in particular: in shooting order
+                at = chrono_at(p, src)
             seg = p.add_clip(src, at=at)
             if body.get("in") not in (None, ""):
                 seg.in_ = max(0.0, parse_time(body["in"]))
@@ -773,7 +776,7 @@ def create_app(cfg: Config) -> FastAPI:
         at = edits.insert_index_at(p, float(body["at_time"])) if body.get("at_time") is not None else None
         ids = []
         for it in items:
-            seg = p.add_clip(it["src"], at=at)
+            seg = p.add_clip(it["src"], at=at if at is not None else chrono_at(p, it["src"]))
             if it.get("in") not in (None, ""):
                 seg.in_ = max(0.0, parse_time(it["in"]))
             if it.get("out") not in (None, ""):
@@ -1027,7 +1030,7 @@ def create_app(cfg: Config) -> FastAPI:
             for rel in media.sort_by_capture_time(p, rels):
                 media.prepare_async(p, rel)
                 if body.get("add", True) and not any(s.src == rel for s in p.timeline):
-                    p.add_clip(rel)
+                    p.add_clip(rel, at=chrono_at(p, rel))
                 added.append(rel)
         commit(p)
         return {"added": added, "project": project_json(p)}
@@ -1057,7 +1060,7 @@ def create_app(cfg: Config) -> FastAPI:
             rel = f"clips/{dst.name}"
             media.prepare_async(p, rel)
             if add and not any(s.src == rel for s in p.timeline):
-                p.add_clip(rel)
+                p.add_clip(rel, at=chrono_at(p, rel))
             added.append(rel)
         commit(p)
         return {"added": added, "project": project_json(p)}
@@ -1759,6 +1762,187 @@ def create_app(cfg: Config) -> FastAPI:
             raise HTTPException(502, str(e))
         return Response(content=data, media_type=ctype, headers={"Cache-Control": "max-age=86400"})
 
+    def chrono_at(p: Project, rel: str) -> int | None:
+        """Where a clip goes so the timeline stays in shooting order (None: its time is unknown → the end)."""
+        try:
+            sh = chrono.clip_shot(p.folder, rel, cfg)
+        except Exception:
+            sh = None
+        return chrono.insert_index(p, chrono.utc_dt(sh["utc"]), cfg) if sh else None
+
+    # ------------------------------------------------------------------ the day's clips (the picker)
+    def _dur(v) -> float:
+        d = v.get("duration")
+        if isinstance(d, (int, float)):
+            return float(d)
+        try:
+            return parse_time(str(d or 0))
+        except Exception:
+            return 0.0
+
+    def day_candidates(p: Project, day: dt.date) -> dict:
+        """Every clip that could go in this vlog: the day's Immich videos and the files already in the
+        vlog, each with its shot time (chrono.shot_at), the other vlogs that used it, and whether it is on
+        the timeline. Sorted by when it was shot."""
+        used = chrono.used_index(root, exclude=p.name)
+        srcs = chrono.read_sources(p.folder)
+        on_tl = {s.src for s in p.timeline if s.kind == "clip"}
+        pip_only = {s.pip.src for s in p.timeline if s.kind == "clip" and s.pip} - on_tl
+        by_immich = {v.get("immich"): rel for rel, v in srcs.items() if v.get("immich")}
+        zone = chrono.tz(cfg)
+        items, err = [], None
+        if cfg.immich_url and cfg.immich_api_key:
+            try:
+                ck = f"{day.isoformat()}:1"
+                hit = immich_cache.get(ck)
+                vids = hit[1] if hit and time.time() - hit[0] < 60 else immich().videos_on(day)
+                immich_cache[ck] = (time.time(), vids)
+            except Exception as e:
+                vids, err = [], str(e)
+        else:
+            vids, err = [], "Immich is not connected (Settings)"
+        for v in vids:
+            rel = by_immich.get(v["id"])
+            f = p.clips_dir / (v.get("filename") or "")
+            if not rel and v.get("filename") and f.exists() and (not v.get("size") or f.stat().st_size == v["size"]):
+                rel = f"clips/{f.name}"
+            sh = chrono._corrected({"utc": v.get("created_utc") or v.get("taken_at"), "how": "immich",
+                                    "device": v.get("device") or ""}, cfg)
+            items.append({"key": f"immich:{v['id']}", "source": "immich", "id": v["id"], "filename": v.get("filename"),
+                          "rel": rel, "shot": sh["utc"], "how": sh["how"], "device": sh.get("device", ""),
+                          "duration": _dur(v), "size": v.get("size"), "thumb_url": f"/api/immich/thumb/{v['id']}",
+                          "preview_url": f"/api/immich/video/{v['id']}",
+                          "used_in": sorted({n for k in chrono.clip_keys(v.get("filename"), v.get("size"), v["id"]) for n in used.get(k, [])})})
+        seen = {it["rel"] for it in items if it["rel"]}
+        if p.clips_dir.exists():
+            for f in sorted(p.clips_dir.iterdir()):
+                rel = f"clips/{f.name}"
+                if not is_video(f) or rel in seen or rel in pip_only or f.name.endswith(".part"):
+                    continue
+                try:
+                    info = probe(f, p.cache_dir)
+                    sh = chrono.clip_shot(p.folder, rel, cfg, srcs) or {}
+                except Exception:
+                    continue
+                if sh.get("utc") and chrono.utc_dt(sh["utc"]).astimezone(zone).date() != day:
+                    continue          # listed under the day it was shot
+                st = media.media_status(p, rel)
+                known = srcs.get(rel) or {}
+                items.append({"key": f"file:{rel}", "source": "file", "id": known.get("immich"), "filename": f.name,
+                              "rel": rel, "shot": sh.get("utc"), "how": sh.get("how"), "device": sh.get("device", ""),
+                              "duration": info.duration, "size": f.stat().st_size,
+                              "thumb_url": media_url(p, f"cache/{f.name}.thumb.jpg") if st["thumb"] else None,
+                              "preview_url": media_url(p, f"cache/{f.name}.proxy.mp4") if st["proxy"] else media_url(p, rel),
+                              "used_in": sorted({n for k in chrono.clip_keys(f.name, f.stat().st_size, known.get("immich")) for n in used.get(k, [])})})
+        for it in items:
+            it["on_timeline"] = bool(it["rel"] and it["rel"] in on_tl)
+            it["downloaded"] = bool(it["rel"])
+            t = chrono.utc_dt(it["shot"]) if it.get("shot") else None
+            it["local"] = t.astimezone(zone).isoformat(timespec="seconds")[:19] if t else None
+            a = ai.load(p.cache_dir, p.resolve(it["rel"])) if it["rel"] else None
+            it["ai"] = ai.summary(a, cfg.ai_min_gap) if a else None
+            it["ai_state"] = (ai.STATUS.get(ai.status_key(p.folder, it["rel"])) or {}).get("state") if it["rel"] else None
+        items.sort(key=lambda it: (it.get("shot") or "9", it["filename"] or ""))
+        return {"date": day.isoformat(), "items": items, "immich_error": err,
+                "timeline_has_clips": any(s.kind == "clip" for s in p.timeline)}
+
+    @app.get("/api/projects/{name}/day")
+    def get_day(name: str, date: str | None = None, fresh: bool = False):
+        p = load(name)
+        try:
+            day = dt.date.fromisoformat(date or p.date)
+        except ValueError:
+            day = dt.date.today()
+        if fresh:
+            immich_cache.pop(f"{day.isoformat()}:1", None)
+        return day_candidates(p, day)
+
+    @app.post("/api/projects/{name}/day/apply")
+    def apply_day(name: str, body: dict):
+        """The picker's decision: {date, picked: [keys], remove_unpicked: true, trim?: false}. Downloads the
+        picked Immich clips that aren't here yet, puts every picked clip on the timeline in shooting order
+        (chrono.insert_index) and takes the unpicked ones off it, as one undo step."""
+        p = load(name)
+        days = body.get("days") or [{"date": body.get("date") or p.date, "picked": body.get("picked") or []}]
+        picked, unpicked, keys = [], [], set()
+        for dd in days:      # several days: a clip just after midnight belongs to yesterday's vlog
+            cands = {it["key"]: it for it in day_candidates(p, dt.date.fromisoformat(dd["date"]))["items"]}
+            pk = set(dd.get("picked") or [])
+            keys |= pk
+            picked += [cands[k] for k in pk if k in cands]
+            unpicked += [it for k, it in cands.items() if k not in pk]
+        unpicked = [it for it in unpicked if it["key"] not in keys]
+        remove = bool(body.get("remove_unpicked", True))
+        add = not body.get("trim")
+        job = Job("import", name)
+
+        def work(job: Job):
+            todo = [it for it in picked if not it["rel"]]
+            im = immich() if todo else None
+            for i, it in enumerate(todo):
+                if job.cancel.is_set():
+                    raise RuntimeError("cancelled")
+                job.message = f"downloading {it['filename']} ({i + 1}/{len(todo)})"
+                job.progress = i / max(1, len(todo))
+                path = im.download(it["id"], p.clips_dir, it["filename"])
+                it["rel"] = f"clips/{path.name}"
+                chrono.note_source(p.folder, it["rel"], immich=it["id"], shot=it["shot"], device=it["device"],
+                                   size=path.stat().st_size)
+                try:
+                    media.make_thumbnail(p, it["rel"])
+                except Exception as e:
+                    print(f"[day] thumbnail failed for {it['rel']}: {e}")
+                media.prepare_async(p, it["rel"])
+            job.message = "putting them in order"
+            pp = load(name)
+            on_tl = {s.src for s in pp.timeline if s.kind == "clip"}
+            gone = {it["rel"] for it in unpicked if it["rel"] in on_tl} if remove else set()
+            if gone:
+                pp.timeline = [s for s in pp.timeline if not (s.kind == "clip" and s.src in gone)]
+            srcs = chrono.read_sources(pp.folder)
+            for it in sorted(picked, key=lambda x: x.get("shot") or ""):
+                if it["rel"] in on_tl:
+                    continue
+                job.added.append(it["rel"])
+                if add:
+                    when = chrono.utc_dt(it["shot"]) if it.get("shot") else dt.datetime.max.replace(tzinfo=dt.timezone.utc)
+                    pp.add_clip(it["rel"], at=chrono.insert_index(pp, when, cfg, srcs))
+            commit(pp)
+            job.removed = sorted(gone)
+            job.message = "done"
+
+        return _run_job(job, work).to_dict()
+
+    @app.post("/api/projects/{name}/sort")
+    def sort_by_time(name: str):
+        """Put the clips in shooting order (each keeps the cards leading into it)."""
+        p = load(name)
+        moved = chrono.sort_timeline(p, cfg)
+        commit(p)
+        return project_json(p) | {"moved": moved}
+
+    @app.get("/api/immich/video/{asset_id}")
+    def immich_video(asset_id: str, request: Request):
+        """Immich's browser-playable version of a video, streamed with Range support (hover scrubbing)."""
+        from fastapi.responses import StreamingResponse
+        im = immich()
+        headers = {k: v for k, v in (("Range", request.headers.get("range")),) if v}
+        req = im.client.build_request("GET", f"/assets/{asset_id}/video/playback", headers=headers)
+        r = im.client.send(req, stream=True)
+        if r.status_code >= 400:
+            r.close()
+            raise HTTPException(r.status_code, "Immich could not play that video")
+        out = {k: r.headers[k] for k in ("content-type", "content-length", "content-range", "accept-ranges", "etag")
+               if k in r.headers}
+        out["Cache-Control"] = "max-age=3600"
+
+        def body():
+            try:
+                yield from r.iter_bytes(1 << 16)
+            finally:
+                r.close()
+        return StreamingResponse(body(), status_code=r.status_code, headers=out)
+
     @app.post("/api/projects/{name}/import-immich")
     def import_immich(name: str, body: dict):
         p = load(name)
@@ -1776,6 +1960,8 @@ def create_app(cfg: Config) -> FastAPI:
                 path = im.download(a["id"], p.clips_dir, a.get("filename"))
                 rel = f"clips/{path.name}"
                 job.added.append(rel)
+                chrono.note_source(p.folder, rel, immich=a["id"], shot=a.get("created_utc"), device=a.get("device"),
+                                   size=path.stat().st_size)
                 try:
                     media.make_thumbnail(p, rel)       # one frame: the library card and the trimmer's queue
                 except Exception as e:
@@ -1783,7 +1969,7 @@ def create_app(cfg: Config) -> FastAPI:
                 media.prepare_async(p, rel)            # loudness, and a proxy only if the browser needs one
                 pp = Project.load(p.folder)   # reload: UI may have changed things meanwhile
                 if add and not any(s.src == rel for s in pp.timeline):
-                    pp.add_clip(rel)
+                    pp.add_clip(rel, at=chrono_at(pp, rel))
                     pp.save()  # background import: not an undo step
             job.message = "done"
 
