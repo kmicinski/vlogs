@@ -58,6 +58,50 @@ WORD_MAX = 1.5             # s: a longer "word" swallowed a pause (Whisper stret
 _lock = threading.Lock()
 GPU = threading.RLock()           # held by analyze() for a whole clip: one analysis on the card at a time
 _models: dict = {}
+MODEL_IDLE = 120.0          # s after the last analysis before the models leave the GPU (renders want the memory)
+_idle_timer: threading.Timer | None = None
+
+
+def release_models_later(delay: float | None = None) -> None:
+    """Free the GPU memory the models hold (~2.5 GB) once nothing has been analyzed for `delay` seconds; the next
+    analysis loads them again in a few seconds."""
+    global _idle_timer
+    delay = MODEL_IDLE if delay is None else delay
+    with _lock:
+        if _idle_timer:
+            _idle_timer.cancel()
+        _idle_timer = threading.Timer(delay, _release_models)
+        _idle_timer.daemon = True
+        _idle_timer.start()
+
+
+class _models_idle_after:
+    """Around an analysis: when it leaves the GPU (done, failed or cancelled), restart the idle countdown."""
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        release_models_later()
+
+
+def _release_models() -> None:
+    if not GPU.acquire(blocking=False):        # an analysis is running: try again later
+        release_models_later()
+        return
+    try:
+        with _lock:
+            if not _models:
+                return
+            _models.clear()
+        import gc
+        gc.collect()
+        try:
+            import torch
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+    finally:
+        GPU.release()
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ai")
 _futures: dict[str, Future] = {}  # status key -> the worker's job for it (analyze_many joins a queued one)
 STATUS: dict[str, dict] = {}      # "<project folder>|<src>" -> {state: queued|running|done|error|cancelled, ...}
@@ -181,7 +225,7 @@ def analyze(folder: Path, src_rel: str, cache_dir: Path | None = None, cfg: Conf
         info = probe(src, cache_dir)
     except Exception as e:
         raise RuntimeError(f"{src.name} could not be read: is it a whole video file?") from e
-    with GPU:
+    with GPU, _models_idle_after():
         if not force:
             a = load(cache_dir, src)
             if a is not None:          # someone else analyzed it while we waited for the card

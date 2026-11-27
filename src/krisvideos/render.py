@@ -206,6 +206,8 @@ def _hdr_chain(mode: str, fit_w: int, fit_h: int) -> str:
 
 _no_gpu_decode = threading.local()     # set while a plan is rebuilt after the GPU could not take its decoders
 _cpu_only = threading.Event()          # set while a whole render is redone on the CPU (its shards run on other threads)
+GPU_DECODE_SHARDS = 3                  # shards decoding on NVDEC at once: an HEVC 10-bit decoder holds up to ~1.5 GB
+_gpu_decode_slots = threading.BoundedSemaphore(GPU_DECODE_SHARDS)
 GPU_DECODE_ERRORS = ("CUDA_ERROR", "No device available for decoder", "Hardware device setup failed",
                      "Failed setup for format cuda", "cuCtxCreate")
 KEYFRAMES_ONLY_MARGIN = 1.25   # decode keyframes only when the output wants a frame at most every 1/1.25 GOPs
@@ -1153,7 +1155,16 @@ def render_parallel(p: Project, mode: str, infos: dict, hdr_mode: str, progress,
     def shard(i: int, a: float, b: float) -> None:
         out = work / f"v{i:03d}.mp4"
         build = lambda hm: build_plan(p, mode=mode, hdr_mode=hm, infos=infos, window=(a, b), part="video", output=out)
-        plan = _run_with_hdr_fallback(p, build(hdr_mode), infos, report(f"v{i}", b - a), stop, build)
+        # the 8 GB card holds a few NVDEC decoders next to NVENC and the AI models; the other shards decode on
+        # the CPU from the start rather than failing on the GPU and starting over
+        gpu = _gpu_decode_slots.acquire(blocking=False)
+        _no_gpu_decode.on = not gpu
+        try:
+            plan = _run_with_hdr_fallback(p, build(hdr_mode), infos, report(f"v{i}", b - a), stop, build)
+        finally:
+            _no_gpu_decode.on = False
+            if gpu:
+                _gpu_decode_slots.release()
         with lock:
             plans[f"v{i}"] = plan
             warnings.extend(w for w in plan.warnings if w not in warnings)
