@@ -290,7 +290,7 @@ Since 2026-11-26 the app is hosted on the `sonic` server and Kris uses it from t
   to `/projects/{name}/upload`, "Show in Finder" becomes Download. Deleted vlogs go to `<vlogs>/.trash/`.
 - Service: `systemctl --user {status,restart} krisvideos` (`~/.config/systemd/user/krisvideos.service`), listens
   on 172.17.0.1:8765 for Caddy (`/srv/caddy/Caddyfile`). Vlogs: `/mnt/nvme2tb/kmicinski/Vlogs`; config
-  `~/.config/krisvideos/config.yaml`. Needs ffmpeg ≥ 7 in `~/.local/opt/ffmpeg/bin` (Ubuntu's 4.4 is too old).
+  `~/.config/krisvideos/config.yaml`. Needs a modern ffmpeg in `~/.local/opt/ffmpeg/bin` (`scripts/get-ffmpeg.sh`; Ubuntu's 4.4 is too old). Use 8.1: the 9.x builds need NVIDIA driver ≥ 610 for NVENC (sonic: 595), and `hw.encoder()` silently falls back to libx264 when NVENC won't open.
 - After a code change: `systemctl --user restart krisvideos`; the browser just reloads.
 - Kris reaches it at https://videos.kmicinski.com (Caddy + Authelia, 90-day remember-me; LAN clients resolve it to
   sonic via dnsmasq, so video stays on the LAN). HTTPS is what lets the browser use the Mac's camera/mic.
