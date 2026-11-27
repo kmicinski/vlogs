@@ -294,7 +294,7 @@ def analyze_async(folder: Path, src_rel: str, cfg: Config | None = None, force: 
 
 def analyze_many(folder: Path, srcs: list[str], cfg: Config | None = None, progress=None,
                  cancel: threading.Event | None = None, force: bool = False,
-                 errors: dict | None = None) -> dict[str, dict]:
+                 errors: dict | None = None, retry: bool = True) -> dict[str, dict]:
     """Analyze many clips of one folder (a week of footage) on the AI worker and wait for all of them.
     Cached ones come back at once; the others run one at a time on the GPU, in order, joining a job
     `analyze_async` already queued for the same clip (AFTER callbacks run for each, so the auto-cut still
@@ -355,6 +355,15 @@ def analyze_many(folder: Path, srcs: list[str], cfg: Config | None = None, progr
                 errors[s] = "cancelled"
             break
         tell(s, "done" if s in out else "error")
+    # a CUDA hiccup (memory taken by a render, Immich's models or a second analysis; seen as "invalid device
+    # ordinal" or out-of-memory) usually passes: give each failed clip one more go before reporting it
+    again = [s for s in todo if s in errors and errors[s] != "cancelled"]
+    if retry and again and not (cancel is not None and cancel.is_set()):
+        time.sleep(3)
+        for s in again:
+            errors.pop(s, None)
+        out.update(analyze_many(folder, again, cfg, None, cancel, force, errors, retry=False))
+        tell(None, "done")
     return out
 
 
