@@ -39,12 +39,16 @@ class Immich:
         start = dt.datetime.combine(day, dt.time.min)
         end = start + dt.timedelta(days=days)
         if tz_offset_hours is None:
-            tz_offset_hours = -(dt.datetime.now() - dt.datetime.utcnow()).total_seconds() / 3600 * -1
-        tz = dt.timezone(dt.timedelta(hours=tz_offset_hours))
+            # this machine's local midnight on each end, with that day's own offset (DST). The old way, now() -
+            # utcnow(), read the clock twice: the offset came out as -05:00:00.000019, which Immich rejects.
+            after, before = start.astimezone(), end.astimezone()
+        else:
+            tz = dt.timezone(dt.timedelta(minutes=round(tz_offset_hours * 60)))
+            after, before = start.replace(tzinfo=tz), end.replace(tzinfo=tz)
         body = {
             "type": "VIDEO",
-            "takenAfter": start.replace(tzinfo=tz).isoformat(),
-            "takenBefore": end.replace(tzinfo=tz).isoformat(),
+            "takenAfter": after.isoformat(),
+            "takenBefore": before.isoformat(),
             "order": "asc",
             "size": 250,
             "page": 1,
