@@ -2095,7 +2095,7 @@ def create_app(cfg: Config) -> FastAPI:
             raise HTTPException(400, "nothing picked")
         minutes = min(60.0, max(1.0, float(body.get("minutes") or 10)))
         prompt = str(body.get("prompt") or "").strip()[:2000]
-        engine = body.get("engine") if body.get("engine") in ("claude", "local", "auto") else "auto"
+        engine = body.get("engine") if body.get("engine") in ("claude", "local") else "local"   # Claude only when asked
         job = Job("firstpass", name)
         todo = [it for it in items if not it["rel"]]
         # how much of the bar each stage gets: downloads by bytes, analysis by footage; no downloads → none

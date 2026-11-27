@@ -448,8 +448,10 @@ async function pkApply() {
    Then POST /firstpass and the progress view: the stages, the clip being looked at, counts, ETA. Esc / "Keep
    working" minimizes it to the job bar (a click on the bar brings it back); when the job is done the picker
    closes, the vlog reloads, the plan's summary shows and N starts narrating. */
-const FP_ENGINES = { claude: { name: 'Smart', sub: 'Claude', icon: '✦', desc: 'Claude reads what was said and seen and plans the story' }, local: { name: 'Quick', sub: 'on this machine', icon: '⚡', desc: 'Private and quick: picks the lively moments here' } };
-const fpEngine = () => (lsGet('kv.fpEngine', 'claude') in FP_ENGINES ? lsGet('kv.fpEngine', 'claude') : 'claude');
+// Quick (this machine) is the default: free, private, no account. Smart uses the Claude subscription this server's
+// `claude` CLI is logged in with (never pay-per-use API billing; planner.py strips API keys) and only when chosen.
+const FP_ENGINES = { local: { name: 'Quick', sub: 'on this machine', icon: '⚡', desc: 'Free and private: picks the lively moments right here' }, claude: { name: 'Smart', sub: 'Claude plan', icon: '✦', desc: 'Claude reads what was said and seen and plans the story (uses your Claude subscription, never API billing)' } };
+const fpEngine = () => (lsGet('kv.fpEngine', 'local') in FP_ENGINES ? lsGet('kv.fpEngine', 'local') : 'local');
 const fpMinutes = () => clamp(Math.round(+lsGet('kv.fpMinutes', 10) || 10), 3, 20);
 const FP_ANALYZE_X = 18;          // the analysis runs at about this × realtime (ai.py)
 const FP_DOWNLOAD_BPS = 60e6;     // Immich → sonic, roughly
