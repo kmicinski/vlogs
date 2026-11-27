@@ -83,13 +83,13 @@ def make_proxy(p: Project, src_rel: str, force: bool = False) -> Path:
             "-pix_fmt", "yuv420p", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
     cmd += (["-c:a", "aac", "-b:a", "96k", "-ac", "2"] if info.has_audio else ["-an"])
     cmd += ["-movflags", "+faststart", str(tmp)]
-    r = subprocess.run(_nice(cmd), capture_output=True, text=True)
+    r = hw.run(_nice(cmd))
     if r.returncode != 0 and info.hdr:
         vf = f"scale={fw}:{fh}:out_transfer=bt709:out_primaries=bt709:out_color_matrix=bt709,fps=30,format=yuv420p"
         dev = hw.hw_device_args(hw.DEFAULT_HDR_MODE)
         cmd = [c for c in cmd if c not in dev]
         cmd[cmd.index("-vf") + 1] = vf
-        r = subprocess.run(_nice(cmd), capture_output=True, text=True)
+        r = hw.run(_nice(cmd))
     if r.returncode != 0:
         raise RuntimeError(r.stderr)
     tmp.rename(dst)
@@ -496,10 +496,10 @@ def ingest_recording(p: Project, blob: Path, kind: str, stamp: str, container: s
            "-color_primaries:v", "bt709", "-color_trc:v", "bt709", "-colorspace:v", "bt709"]
     cmd += (["-af", "aresample=48000", "-c:a", "aac", "-b:a", "192k", "-ac", "2"] if has_audio else ["-an"])
     cmd += ["-movflags", "+faststart", "-metadata", f"creation_time={stamp}", str(dst)]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = hw.run(cmd)
     if r.returncode != 0 and has_audio:  # audio track may be unusable in a truncated file; keep the video
         cmd[cmd.index("-af"):cmd.index("-af") + 8] = ["-an"]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = hw.run(cmd)
     if r.returncode != 0 or not dst.exists() or dst.stat().st_size < 1000:
         dst.unlink(missing_ok=True)
         raise RuntimeError(r.stderr[-500:] or "empty output")

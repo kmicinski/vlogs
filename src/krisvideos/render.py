@@ -1165,7 +1165,23 @@ def render(p: Project, mode: str = "final", progress=None, cancel=None, hdr_mode
         media.polish_many(voice_jobs(p, infos), cancel=cancel, status=status)
     if status:
         status("")
-    n = render_workers(workers)
+    try:
+        return _render_encode(p, mode, progress, cancel, hdr_mode, status, workers, infos)
+    except RenderError as e:
+        # the GPU refused an encode (all its sessions taken, e.g. by Plex): do the export again on the CPU
+        # rather than stitch shards from two different encoders
+        if "cancelled" in str(e) or hw.encoder() != "nvenc" or not any(k in str(e) for k in ("nvenc", "NVENC", "Could not open encoder", "OpenEncodeSession")):
+            raise
+        if status:
+            status("the GPU encoder is busy; rendering on the CPU…")
+        with hw.software_encoding():
+            plan = _render_encode(p, mode, progress, cancel, hdr_mode, status, workers, infos)
+        plan.warnings.append("NVENC was unavailable; rendered with libx264")
+        return plan
+
+
+def _render_encode(p: Project, mode, progress, cancel, hdr_mode, status, workers, infos) -> Plan:
+    n = hw.max_workers(render_workers(workers))
     if n > 1:
         plan = render_parallel(p, mode, infos, hdr_mode, progress, cancel, n, status=status)
         if plan is not None:

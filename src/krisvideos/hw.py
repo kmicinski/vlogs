@@ -19,8 +19,19 @@ IS_MAC = sys.platform == "darwin"
 DEFAULT_HDR_MODE = "vt" if IS_MAC else "zs"
 
 
-@lru_cache(maxsize=1)
+# A GeForce card opens only a handful of NVENC sessions at once (and Plex may hold some), so a parallel
+# export runs at most this many shards on the GPU. 6 shards on NVENC export as fast as 32 on libx264 here
+# (3-min vlog: 28 s vs 31 s) at a fifth of the CPU.
+MAX_NVENC_JOBS = int(os.environ.get("KRISVIDEOS_NVENC_JOBS", "6"))
+_forced: str | None = None      # software_encoding() sets it while a render redoes itself without the GPU
+
+
 def encoder() -> str:
+    return _forced or _detect()
+
+
+@lru_cache(maxsize=1)
+def _detect() -> str:
     forced = os.environ.get("KRISVIDEOS_ENCODER", "").strip().lower()
     if forced in ("videotoolbox", "nvenc", "x264"):
         return forced
@@ -59,6 +70,61 @@ def hevc(bitrate: int | str) -> list[str]:
         return ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-b:v", br, "-maxrate", _scale(br, 1.5),
                 "-bufsize", _scale(br, 2), "-tag:v", "hvc1", "-profile:v", "main"]
     return ["-c:v", "libx265", "-preset", "medium", "-b:v", br, "-tag:v", "hvc1"]
+
+
+def max_workers(n: int) -> int:
+    """How many ffmpegs a parallel export may run at once with this encoder."""
+    return max(1, min(n, MAX_NVENC_JOBS)) if encoder() == "nvenc" else n
+
+
+def uses_gpu_encoder(cmd: list[str]) -> bool:
+    return any(c in ("h264_nvenc", "hevc_nvenc") for c in cmd)
+
+
+def gpu_encoder_failed(cmd: list[str], stderr: str) -> bool:
+    """The GPU would not take the encode (too many sessions, driver trouble), as opposed to a bad graph."""
+    e = stderr or ""
+    return uses_gpu_encoder(cmd) and any(k in e for k in ("nvenc", "NVENC", "OpenEncodeSession", "Could not open encoder"))
+
+
+def software(cmd: list[str]) -> list[str]:
+    """The same ffmpeg command with its NVENC encoder swapped for libx264 / libx265."""
+    out, i = [], 0
+    while i < len(cmd):
+        c = cmd[i]
+        if c == "-c:v" and i + 1 < len(cmd) and cmd[i + 1] in ("h264_nvenc", "hevc_nvenc"):
+            out += ["-c:v", "libx264" if cmd[i + 1] == "h264_nvenc" else "libx265"]
+            i += 2
+            continue
+        if c == "-rc" and i + 1 < len(cmd) and cmd[i + 1] == "vbr":
+            i += 2
+            continue
+        if c == "-preset" and i + 1 < len(cmd) and cmd[i + 1].startswith("p") and cmd[i + 1][1:].isdigit():
+            out += ["-preset", "veryfast" if int(cmd[i + 1][1:]) <= 3 else "medium"]
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return out
+
+
+def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+    """subprocess.run(capture_output, text) that redoes an encode on the CPU when the GPU refuses it."""
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if r.returncode != 0 and gpu_encoder_failed(cmd, r.stderr):
+        r = subprocess.run(software(cmd), capture_output=True, text=True, **kw)
+    return r
+
+
+class software_encoding:
+    """with software_encoding(): plans built inside use libx264 instead of NVENC."""
+    def __enter__(self):
+        global _forced
+        self._prev, _forced = _forced, "x264"
+
+    def __exit__(self, *exc):
+        global _forced
+        _forced = self._prev
 
 
 def _scale(br: str, k: float) -> str:
