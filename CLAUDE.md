@@ -292,6 +292,12 @@ Since 2026-11-26 the app is hosted on the `sonic` server and Kris uses it from t
   on 172.17.0.1:8765 for Caddy (`/srv/caddy/Caddyfile`). Vlogs: `/mnt/nvme2tb/kmicinski/Vlogs`; config
   `~/.config/krisvideos/config.yaml`. Needs ffmpeg ≥ 7 in `~/.local/opt/ffmpeg/bin` (Ubuntu's 4.4 is too old).
 - After a code change: `systemctl --user restart krisvideos`; the browser just reloads.
+- Kris reaches it at https://videos.kmicinski.com (Caddy + Authelia, 90-day remember-me; LAN clients resolve it to
+  sonic via dnsmasq, so video stays on the LAN). HTTPS is what lets the browser use the Mac's camera/mic.
+- Quick capture: `?record` (`?record=screen|voiceover`) opens today's vlog (created with the intro if missing),
+  seeks to the end and opens the recorder (`quickRecord` in app.js). `scripts/mac-launchers.sh` (run on the Mac)
+  makes `KrisVideos.app` and `Record Vlog.app`, chromeless Chrome windows on those URLs. When Kris wants recording
+  even faster, this is the path to shorten.
 
 ## Development
 - `uv sync`; run with `.venv/bin/vlog ...`; GUI: `.venv/bin/vlog serve --port 8799`.

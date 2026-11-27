@@ -2387,7 +2387,7 @@ function pickMime(kind) {
   return c.find(m => MediaRecorder.isTypeSupported(m)) || '';
 }
 async function openRecorder(mode = 'clip') {
-  if (!navigator.mediaDevices) return toast('Recording needs a secure context (localhost is fine)', true);
+  if (!navigator.mediaDevices) return toast('Recording needs a secure page: open https://videos.kmicinski.com (or localhost)', true);
   stop();
   const portrait = P.layout && P.layout.orientation === 'portrait';
   REC.mode = mode;
@@ -2753,4 +2753,20 @@ document.addEventListener('fullscreenchange', () => VP.fitCanvas());
 window.addEventListener('resize', () => { if (P) { renderTimeline(); VP.fitCanvas(); } });
 
 // ================================================================== boot
-(async () => { await guard(loadProjects); })();
+// `?record` (or `?record=screen` / `?record=voiceover`) is the quick-capture launch: open today's vlog
+// (made with the intro if it doesn't exist yet), put the playhead at the end so takes pile up in order,
+// and open the recorder with the camera live. The Mac's "Record vlog" launcher opens this URL.
+async function quickRecord(mode) {
+  const d = new Date(), today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const list = await api('GET', '/api/projects');
+  if (!list.some(p => p.name === today)) await api('POST', '/api/projects', { name: today, opening: true });
+  await loadProjects(today);
+  seek(total(), true);
+  await openRecorder(['screen', 'voiceover'].includes(mode) ? mode : 'clip');
+}
+(async () => {
+  const q = new URLSearchParams(location.search);
+  if (!q.has('record')) return guard(loadProjects);
+  history.replaceState(null, '', location.pathname);   // a reload is then an ordinary launch
+  await guard(() => quickRecord(q.get('record')));
+})();
