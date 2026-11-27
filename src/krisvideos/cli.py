@@ -678,7 +678,7 @@ def cmd_analyze(cfg, a):
         res = ai.analyze(p.folder, rel, cfg=cfg, force=a.force)
         sm = ai.summary(res, cfg.ai_min_gap)
         print(f"[{i + 1}/{len(srcs)}] {rel}  {fmt_time(sm['duration'])}  people {sm['people']:.0%}  speech {sm['speech']:.0%}"
-              f"  empty {fmt_time(sm['empty_total'])}  ({__import__('time').time() - t0:.1f}s)")
+              f"  empty {fmt_time(sm['empty_total'])}  {len(ai.scenes(res))} scene(s)  ({__import__('time').time() - t0:.1f}s)")
 
 
 def cmd_autocut(cfg, a):

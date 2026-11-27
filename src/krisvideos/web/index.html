@@ -16,6 +16,7 @@
   <span class="spacer"></span>
   <button id="pickBtn" class="pill" title="Pick which of the day's clips go in the vlog (P)">Pick clips</button>
   <button id="addBtn" class="pill">+ Add</button>
+  <button id="narrateBtn" class="pill narrate" title="Narrate the vlog: a voiceover booth (N)"><i class="narr-dot"></i>Narrate</button>
   <button id="scriptBtn" class="pill ghost" title="Edit the project script">Script</button>
   <button id="renderPreviewBtn" class="pill ghost" title="Render an accurate preview with transitions, music and narration (⌘⏎)">Render preview</button>
   <button id="exportBtn" class="pill primary" title="Export the finished video (⇧⌘⏎)">Export ▾</button>
@@ -82,7 +83,11 @@
   <div class="mark"></div>
   <h1>KrisVideos</h1>
   <p>Daily vlogs, out the door in minutes.</p>
-  <button id="welcomeNew" class="pill primary">Start today's vlog</button>
+  <div class="welcome-go">
+    <button id="welcomeWeek" class="pill primary" title="All of the week's videos from Immich, cut into one vlog you narrate over">▦ This week's footage</button>
+    <button id="welcomeNew" class="pill">One day</button>
+  </div>
+  <p class="welcome-hint">Pick the week's clips, press <b>F</b> for a first pass, then just talk over it.</p>
 </div>
 
 <div id="sheet" class="hidden"><div class="sheetbox"><div id="sheetBody"></div></div></div>
@@ -90,5 +95,6 @@
 <div id="toast" class="hidden"></div>
 <script src="/static/app.js"></script>
 <script src="/static/picker.js"></script>
+<script src="/static/narrate.js"></script>
 </body>
 </html>

@@ -17,6 +17,9 @@ let P = null, sel = null, selVo = null, selSting = null, selImg = null, selMusic
 const SELS = new Set();   // every selected id: clips (sN) and sounds on A2 / narration (vN); `sel` / `selVo` are the primary ones
 let T = 0, playing = false, job = null, pollTimer = null, lastYaml = '';
 const clock = { t0: 0, wall: 0 };
+// narration mode (narrate.js) steers the live player: noVoice = narration layers stay silent while a take records
+// over them, duck = clip sound ducked as if narration played, forceLive = never switch to the rendered preview
+const LIVE = { noVoice: false, duck: false, forceLive: false };
 
 // ================================================================== helpers
 async function api(method, url, body, raw = false) {
@@ -134,8 +137,10 @@ async function openProject(name) {
     const run = (await api('GET', '/api/jobs')).find(j => j.status === 'running' && j.project === name && (j.kind === 'render' || j.kind === 'preview'));
     if (run) watchJob(run, jobDone(run.kind, 0));
   } catch { }
+  if (typeof fpReattach === 'function') fpReattach(name);     // a first pass still running (picker.js)
 }
-const jobDone = (kind, t) => async () => { await refresh(); if (kind === 'preview') { seek(t, true); toast('Preview ready — the player now shows the real mix'); } else toast('Export complete'); };
+const jobDone = (kind, t) => async () => { if (typeof nrJobDone === 'function' && nrJobDone(kind)) return;   // the narration booth is open: it takes the news without moving the playhead
+  await refresh(); if (kind === 'preview') { seek(t, true); toast('Preview ready — the player now shows the real mix'); } else toast('Export complete'); };
 function setProject(p) {
   P = p;
   for (const id of [...SELS]) if (!P.timeline.some(s => s.id === id) && !(P.voiceovers || []).some(v => v.id === id)) SELS.delete(id);
@@ -202,7 +207,7 @@ const AUD = (() => {
     let voActive = false, anyVoDuck = false;
     for (const { v, el } of vos) {
       const spd = v.speed || 1;      // narration or a clip's sound unlinked from its picture: the part of its file from `in`, at its speed
-      const active = t >= v.at && t < v.at + (v.duration || 0) && spd <= 16;
+      const active = t >= v.at && t < v.at + (v.duration || 0) && spd <= 16 && !(LIVE.noVoice && v.kind !== 'clip');
       if (active) { voActive = true; if (v.duck_clips) anyVoDuck = true; }
       const want = (v.in || 0) + (t - v.at) * spd;
       if (play && active) {
@@ -228,7 +233,7 @@ const AUD = (() => {
       if (play) { const want = (t + (P.music.start || 0)); if (music.paused || (music.duration && Math.abs(((music.currentTime - want) % music.duration)) > 0.5)) { try { music.currentTime = music.duration ? want % music.duration : want; } catch { } music.play().catch(() => { }); } }
       else if (!music.paused) music.pause();
     }
-    return { clip: anyVoDuck ? 0.35 : 1 };
+    return { clip: anyVoDuck || LIVE.duck ? 0.35 : 1 };
   }
   function pause() { if (music) music.pause(); vos.forEach(x => x.el.pause()); stings.forEach(x => x.el.pause()); }
   return { reset, projectChanged, sync, pause };
@@ -240,7 +245,7 @@ const VP = (() => {
   cards.forEach(c => c.classList.add('tcard'));
   const owner = new Map();   // element -> segment id it currently shows
   let rendered = false;
-  const useRendered = () => !!(P && P.preview && !P.preview.stale);
+  const useRendered = () => !LIVE.forceLive && !!(P && P.preview && !P.preview.stale);
   const setSrc = (v, url) => { if (v.dataset.url !== url) { v.dataset.url = url; v.src = url; v.load(); } };
   // channel routing for one-sided takes (a mic on the right channel only): the element plays through Web
   // Audio and the chosen channel is copied to both ears, like render.py's pan filter. An element is hooked
@@ -1505,12 +1510,14 @@ function renderMusicInspector(el, close) {
 $('#pickBtn').onclick = () => openPicker();
 $('#addBtn').onclick = e => popover(e.currentTarget, [
   { label: "Pick the day's clips…", k: 'P', fn: () => openPicker() },
+  { label: "This week's footage → first pass…", fn: () => openPicker({}) },
   { label: 'Put clips in shooting order', fn: () => guard(async () => { const r = await api('POST', `/api/projects/${P.name}/sort`); setProject(r); toast(r.moved ? 'Clips are in the order they were shot (⌘Z undoes)' : 'Already in shooting order'); }) },
   { label: 'From Immich (any clip)…', fn: () => openLibrary('immich') },
   { label: 'From files…', fn: () => openLibrary('files') },
   { label: 'Record camera…', k: 'R', fn: () => openRecorder('clip') },
   { label: 'Record screen (+ camera)…', fn: () => openRecorder('screen') },
   { label: 'Record voiceover…', fn: () => openRecorder('voiceover') },
+  { label: 'Narrate the whole vlog…', k: 'N', fn: () => openNarrate() },
   '-',
   { label: 'Title card', fn: addTitleSheet },
   { label: 'Picture over the video…', k: '⌘V pastes', fn: () => pickImages() },
@@ -2235,18 +2242,18 @@ function trimKey(e) {
 function watchJob(j, onDone) {
   job = j; const bar = $('#jobBar'); bar.classList.remove('hidden'); $('#doneBar').classList.add('hidden');
   $('#renderPreviewBtn').disabled = $('#exportBtn').disabled = true; clearInterval(pollTimer);
-  const label = { preview: 'Rendering preview', render: 'Exporting', import: 'Importing' }[j.kind] || j.kind;
+  const label = { preview: 'Rendering preview', render: 'Exporting', import: 'Importing', firstpass: 'First pass' }[j.kind] || j.kind;
   const t0 = Date.now();
   pollTimer = setInterval(async () => {
     try { j = await api('GET', `/api/jobs/${j.id}`); } catch { return; }
-    const pct = Math.round(j.progress * 100); const el = (Date.now() - t0) / 1000; const eta = j.progress > 0.05 ? Math.round(el / j.progress - el) : null;
+    const pct = Math.round(j.progress * 100); const el = (Date.now() - t0) / 1000; const eta = j.progress > 0.05 && j.kind !== 'firstpass' ? Math.round(el / j.progress - el) : null;   // a first pass says its own
     $('#jobBar .fill').style.width = `${pct}%`;
     $('#jobBar .msg').textContent = `${label} · ${pct}%${eta != null && eta > 1 ? ` · about ${eta}s left` : ''}${j.message ? ' · ' + j.message : ''}`;
     if (j.status !== 'running') {
       clearInterval(pollTimer); job = null; bar.classList.add('hidden'); $('#renderPreviewBtn').disabled = $('#exportBtn').disabled = false;
       if (j.status === 'error') toast(`${label} failed: ${j.error.split('\n').slice(-2).join(' ')}`, true);
       else if (j.status === 'cancelled') toast('Cancelled');
-      else { (j.warnings || []).forEach(w => toast(w, true)); if (onDone) await onDone(j); }
+      else { if (j.kind !== 'firstpass') (j.warnings || []).forEach(w => toast(w, true)); if (onDone) await onDone(j); }   // a first pass shows its warnings in its result
     }
   }, 400);
 }
@@ -2367,25 +2374,59 @@ function renameSheet() {
     toast(`Now “${r.project.title}”${r.name !== P.name ? ` in ${r.name}` : ''}`);
   });
 }
-$('#welcomeNew').onclick = newProjectSheet;
-async function newProjectSheet() {
-  const today = new Date().toISOString().slice(0, 10);
+$('#welcomeNew').onclick = () => newProjectSheet('day');
+$('#welcomeWeek').onclick = () => newProjectSheet('week');
+/* New vlog: "This week's footage" (a vlog named after the week's first day, "2026-11-21-week", titled "Week of
+   Nov 21"; opens the picker on the whole week, where F makes the first pass) or "One day" (the daily vlog).
+   The choice is remembered (kv.newKind). */
+async function newProjectSheet(kind) {
+  kind = kind === 'week' || kind === 'day' ? kind : lsGet('kv.newKind', 'week');
+  const today = todayIso();
   const imm = await api('GET', '/api/immich/status').catch(() => ({ ok: false }));
-  sheet(`<h2>New vlog</h2>${field('Date / folder', `<input id="m_n" type="text" value="${today}">`)}${field('Title', `<input id="m_t" type="text" placeholder="${new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}">`)}
+  let wk = pkDefaultWeek();
+  const dayTitle = new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+  sheet(`<h2>New vlog</h2>
+    <div class="np-kinds">
+      <button class="np-kind" data-k="week"><i class="np-ic"><svg viewBox="0 0 22 18" width="22" height="18"><rect x="1" y="1" width="20" height="16" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.6"/>${[3, 5, 2, 6, 7, 4, 5].map((h, k) => `<rect x="${3.6 + k * 2.2}" y="${13 - h}" width="1.4" height="${h}" rx=".7" fill="currentColor"/>`).join('')}</svg></i><b>This week's footage</b><span id="np_wk"></span><em>Everything from the week, cut into one vlog you narrate over</em></button>
+      <button class="np-kind" data-k="day"><i class="np-ic"><svg viewBox="0 0 22 18" width="22" height="18"><circle cx="11" cy="9" r="3.6" fill="currentColor"/><g stroke="currentColor" stroke-width="1.6" stroke-linecap="round">${[0, 1, 2, 3, 4, 5, 6, 7].map(k => { const a = k * Math.PI / 4, c = Math.cos(a), s = Math.sin(a); return `<line x1="${(11 + 5.8 * c).toFixed(1)}" y1="${(9 + 5.8 * s).toFixed(1)}" x2="${(11 + 7.6 * c).toFixed(1)}" y2="${(9 + 7.6 * s).toFixed(1)}"/>`; }).join('')}</g></svg></i><b>One day</b><span>${esc(dayTitle)}</span><em>The daily vlog: pick that day's clips</em></button>
+    </div>
+    <div class="np-week" id="np_wrow"><button class="iconbtn" id="np_prev" title="A week earlier">‹</button><span id="np_wlbl"></span><button class="iconbtn" id="np_next" title="A week later">›</button></div>
+    ${field('Folder', `<input id="m_n" type="text" value="${today}">`)}${field('Title', `<input id="m_t" type="text" placeholder="${esc(dayTitle)}">`)}
     <div class="check"><input type="checkbox" id="m_o" checked><label for="m_o">Start with the intro (masthead → black → date card)</label></div>
-    <div class="check"><input type="checkbox" id="m_i" ${imm.ok ? 'checked' : 'disabled'}><label for="m_i">Pick that day's clips${imm.ok ? '' : ' <span class="muted">(Immich not connected)</span>'}</label></div>
+    <div class="check" id="m_irow"><input type="checkbox" id="m_i" ${imm.ok ? 'checked' : 'disabled'}><label for="m_i"><span id="m_ilbl">Pick that day's clips</span>${imm.ok ? '' : ' <span class="muted">(Immich not connected)</span>'}</label></div>
     <div class="foot"><button class="pill" data-close>Cancel</button><button class="pill primary" id="s_ok">Create</button></div>`);
+  let typed = false;
+  $('#m_n').oninput = $('#m_t').oninput = () => { typed = true; };
+  const paint = () => {
+    $$('.np-kind').forEach(b => b.classList.toggle('on', b.dataset.k === kind));
+    $('#np_wrow').classList.toggle('hidden', kind !== 'week');
+    const lbl = pkRangeLabel(wk.start, wk.end);
+    $('#np_wk').textContent = lbl; $('#np_wlbl').textContent = lbl;
+    $('#m_ilbl').textContent = kind === 'week' ? "Pick the week's clips (then F makes the first pass)" : "Pick that day's clips";
+    $('#s_ok').textContent = kind === 'week' ? 'Create and pick the week' : 'Create';
+    if (!typed) {
+      $('#m_n').value = kind === 'week' ? pkWeekName(wk.start) : today;
+      $('#m_t').value = ''; $('#m_t').placeholder = kind === 'week' ? pkWeekTitle(wk.start) : dayTitle;
+    }
+  };
+  $$('.np-kind').forEach(b => b.onclick = () => { kind = b.dataset.k; lsSet('kv.newKind', kind); typed = false; paint(); });
+  $('#np_prev').onclick = () => { wk = { start: pkShift(wk.start, -7), end: pkShift(wk.end, -7) }; typed = false; paint(); };
+  $('#np_next').onclick = () => { wk = { start: pkShift(wk.start, 7), end: pkShift(wk.end, 7) }; typed = false; paint(); };
+  paint();
   $('#s_ok').onclick = () => guard(async () => {
     const trim = trimOnImport();
     const pick = $('#m_i') && $('#m_i').checked;
-    const r = await api('POST', '/api/projects', { name: $('#m_n').value, title: $('#m_t').value || null, opening: $('#m_o').checked, pull_immich: false, trim });
+    const week = kind === 'week';
+    const title = $('#m_t').value.trim() || (week ? pkWeekTitle(wk.start) : null);
+    const r = await api('POST', '/api/projects', { name: $('#m_n').value.trim(), title, opening: $('#m_o').checked, pull_immich: false, trim });
     closeSheet(); await loadProjects(r.project.name);
-    if (pick) openPicker(/^\d{4}-\d\d-\d\d$/.test(r.project.name) ? r.project.name : r.project.date);
+    if (week && pick) openPicker({ start: wk.start, end: wk.end });
+    else if (pick) openPicker(/^\d{4}-\d\d-\d\d$/.test(r.project.name) ? r.project.name : r.project.date);
   });
 }
 $('#helpBtn').onclick = showHelp;
 function showHelp() {
-  const rows = [['space', 'play / pause'], ['I / O', 'mark in / out at the playhead'], ['X', 'mark the whole clip under the playhead'], ['⌫', 'cut out the marked part (no marks: delete the selected segment)'], ['K', 'keep only the marked part of the clip(s)'], ['S', 'split at the playhead (also C, ⌘K)'], ['Q / W', 'trim the clip\'s start / end to the playhead'], ['T', 'cut to a title card here'], ['← →', 'step one frame (⇧ for a second)'], ['↑ ↓', 'select previous / next segment (⇧ extends the selection)'], ['⇧-click / ⌘-click', 'select a range of clips / add or take out one (groups come along)'], ['⌘A', 'select every clip'], ['⌘G / ⇧⌘G', 'group the selected clips so they select and move together / ungroup'], ['⌘L', 'unlink a clip\'s sound from its picture (it gets its own block on A2) / link it back'], ['[ ]', 'move the selected segment(s)'], ['R', 'record (Space during a recording drops a marker)'], ['M', 'add / remove a marker at the playhead'], [', .', 'jump to the previous / next marker'], ['⌘V', 'paste a picture over the video at the playhead'], ['⌘Z / ⇧⌘Z', 'undo / redo'], ['⌘+ ⌘− ⌘0', 'zoom the timeline / fit'], ['esc', 'clear the marks / deselect / close'], ['F', 'fullscreen player'], ['⌘⏎', 'render preview'], ['⇧⌘⏎', 'export'], ['⌘N', 'new vlog']];
+  const rows = [['space', 'play / pause'], ['I / O', 'mark in / out at the playhead'], ['X', 'mark the whole clip under the playhead'], ['⌫', 'cut out the marked part (no marks: delete the selected segment)'], ['K', 'keep only the marked part of the clip(s)'], ['S', 'split at the playhead (also C, ⌘K)'], ['Q / W', 'trim the clip\'s start / end to the playhead'], ['T', 'cut to a title card here'], ['← →', 'step one frame (⇧ for a second)'], ['↑ ↓', 'select previous / next segment (⇧ extends the selection)'], ['⇧-click / ⌘-click', 'select a range of clips / add or take out one (groups come along)'], ['⌘A', 'select every clip'], ['⌘G / ⇧⌘G', 'group the selected clips so they select and move together / ungroup'], ['⌘L', 'unlink a clip\'s sound from its picture (it gets its own block on A2) / link it back'], ['[ ]', 'move the selected segment(s)'], ['R', 'record (Space during a recording drops a marker)'], ['N', 'narrate: the voiceover booth (Space records / pauses, ← → segments, R redoes a segment)'], ['M', 'add / remove a marker at the playhead'], [', .', 'jump to the previous / next marker'], ['⌘V', 'paste a picture over the video at the playhead'], ['⌘Z / ⇧⌘Z', 'undo / redo'], ['⌘+ ⌘− ⌘0', 'zoom the timeline / fit'], ['esc', 'clear the marks / deselect / close'], ['F', 'fullscreen player'], ['⌘⏎', 'render preview'], ['⇧⌘⏎', 'export'], ['⌘N', 'new vlog']];
   sheet(`<h2>Keyboard</h2><div class="kbd-grid">${rows.map(([k, d]) => `<kbd>${k}</kbd><span>${d}</span>`).join('')}</div><p class="muted" style="margin-top:14px">Click the ruler to jump there (the faint red line shows where a click lands); drag the red playhead, or drag on the ruler while paused, to scrub — while playing, the playhead only moves when you let go. Shift-drag the ruler to mark a range and drag its edges to adjust it. Double-click a clip to re-trim it against the whole source. Pictures over the video sit on the pink lane above the clips: drag them to move, drag their ends to change how long they show, and drag them on the video to place them (corners resize). Drag the blue handles on a selected clip to trim, drag blocks to reorder. Music lives on the orange lane, anchored to the clips: splitting a clip keeps the song playing over both halves; select the music and use <b>✂ Split at playhead</b> to make pieces you can fade or delete on their own. <b>Log / Linear</b> switches how wide clips are drawn; ⌘-scroll zooms.</p><div class="foot"><button class="pill" data-close>Close</button></div>`);
 }
 
@@ -2754,6 +2795,7 @@ document.addEventListener('keydown', e => {
     case 't': ctxActions.title(); break;
     case 'r': openRecorder('clip'); break;
     case 'p': openPicker(); break;
+    case 'n': if (typeof openNarrate === 'function') openNarrate(); break;
     case 'f': { const c = $('#canvas'); document.fullscreenElement ? document.exitFullscreen() : c.requestFullscreen && c.requestFullscreen(); break; }
     case '?': showHelp(); break;
     case 'Backspace': case 'Delete': e.preventDefault(); if (markRange()) cutRange(); else if (SELS.size > 1) removeSel(); else if (s) $('#segDelete').click(); else if (selImg) deleteImage(selImg); else if (selVo) $('#voDel').click(); else if (selSting) $('#stDel').click(); break;

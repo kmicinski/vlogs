@@ -60,6 +60,8 @@ TALK_MIN_WORDS = 4      # fewer words ("Good job.") is incidental: it stays part
 TALK_PAD = (0.35, 0.6)  # s before the first / after the last word (Whisper edges are a little tight)
 DARK = 0.06             # mean luma: a pocket or a lens cap
 HANDHELD_MOTION = 0.06  # median frame difference of a piece: the camera is moving, not just him
+SAME_VIEW = 0.7         # ai.similar() of two scenes' signatures: at least this = the same spot (no cut)
+SAME_PLACE = 0.55       # ...of two pieces' signatures: at least this = may be one activity
 SESSION_GAP = 600.0     # s between clips that can still be one activity
 SCENE_LUMA_JUMP = 0.12  # a brightness change this big (smoothed) = the camera moved to another spot
 REVEAL = 1.5            # first/last piece of an activity: this much slower (and worth more) than its middle
@@ -193,6 +195,7 @@ class Cand:
     k: float = 1.0                  # how strongly the global compression applies (short activities resist)
     value: float = 1.0
     fixed: bool = False             # talk: always 1×, never compressed
+    sig: str | None = None          # ai.sig_at at its middle (what the picture looks like), when the analysis has it
 
     @property
     def length(self) -> float:
@@ -294,14 +297,18 @@ def _talk_spans(words: list[list], dur: float) -> list[tuple[float, float, list]
 def _scene_cuts(a: dict, rs: list[dict]) -> list[float]:
     """Where the camera moved to another spot. `ai.scenes(a)` (shot segmentation from the per-sample visual
     signatures) when ai.py has it; else brightness jumps in the smoothed luma."""
-    fn = getattr(ai, "scenes", None)
-    if fn:
+    fn, sim = getattr(ai, "scenes", None), getattr(ai, "similar", None)
+    if fn and a.get("sig"):
+        # ai.scenes also starts a scene when someone enters or leaves, or talking starts: the empty stretches and
+        # the talk are cut already, so only a change of *view* (the next scene doesn't look like this one) splits
         try:
-            cuts = []
+            cuts, prev = [], None
             for sc in fn(a) or []:
-                t0 = sc.get("t0", sc.get("start")) if isinstance(sc, dict) else sc[0]
-                if t0 and t0 > 0.5:
-                    cuts.append(float(t0))
+                t0 = float(sc.get("start", sc.get("t0", 0)))
+                if prev is not None and t0 > 0.5 and (not sim or not sc.get("sig") or not prev.get("sig")
+                                                      or sim(prev["sig"], sc["sig"]) < SAME_VIEW):
+                    cuts.append(t0)
+                prev = sc
             return sorted(cuts)
         except Exception:
             pass
@@ -349,7 +356,7 @@ def _dark_runs(rs: list[dict], dur: float) -> list[tuple[float, float]]:
     return out
 
 
-def _stats(c: Cand, rs: list[dict]) -> None:
+def _stats(c: Cand, rs: list[dict], a: dict | None = None) -> None:
     win = [r for r in rs if c.in_ <= r["t"] <= c.out] or [min(rs, key=lambda r: abs(r["t"] - c.in_))] if rs else []
     if not win:
         return
@@ -357,6 +364,11 @@ def _stats(c: Cand, rs: list[dict]) -> None:
     c.motion = _median([r["motion"] for r in win])
     c.luma = _median([r["luma"] for r in win], 0.5)
     c.handheld = c.motion > HANDHELD_MOTION and len(win) >= 3
+    if a is not None and a.get("sig") and hasattr(ai, "sig_at"):
+        try:
+            c.sig = ai.sig_at(a, (c.in_ + c.out) / 2)
+        except Exception:
+            c.sig = None
 
 
 def clip_cands(src: str, a: dict | None, shot: dt.datetime | None, duration: float, min_gap: float = 3.0,
@@ -379,7 +391,7 @@ def clip_cands(src: str, a: dict | None, shot: dt.datetime | None, duration: flo
     for t0, t1, g in talks:
         said = " ".join(w[2] for w in g)
         c = Cand(next(ids), src, t0, t1, "talk", at(t0), said=said, words=len(g), fixed=True)
-        _stats(c, rs)
+        _stats(c, rs, a)
         if c.luma < DARK and c.people == 0:
             continue                      # talking in the pocket: nothing to see (the narration covers it)
         out.append(c)
@@ -392,7 +404,7 @@ def clip_cands(src: str, a: dict | None, shot: dt.datetime | None, duration: flo
             if b1 - b0 < MIN_WORK:
                 continue
             c = Cand(next(ids), src, round(b0, 3), round(b1, 3), "work", at(b0))
-            _stats(c, rs)
+            _stats(c, rs, a)
             if c.people == 0 and not any(b0 - 1 <= w[0] <= b1 + 1 for w in words):
                 continue                  # the edges of the empty stretches
             out.append(c)
@@ -404,7 +416,7 @@ def clip_cands(src: str, a: dict | None, shot: dt.datetime | None, duration: flo
             mid = dur / 2
             half = min(dur, BROLL_SECS) / 2
             c = Cand(next(ids), src, round(max(0, mid - half), 3), round(min(dur, mid + half), 3), "broll", at(mid - half))
-            _stats(c, rs)
+            _stats(c, rs, a)
             out.append(c)
     return sorted(out, key=lambda c: c.in_)
 
@@ -417,8 +429,12 @@ def _sessions(cands: list[Cand], zone) -> None:
     for c in seq:
         g = groups[-1] if groups else None
         p = g[-1] if g else None
-        same = (p is not None and c.role == p.role == "work" and c.handheld == p.handheld
-                and abs(c.luma - p.luma) <= SCENE_LUMA_JUMP)
+        same = p is not None and c.role == p.role == "work" and c.handheld == p.handheld
+        if same:
+            if c.sig and p.sig and hasattr(ai, "similar"):
+                same = ai.similar(c.sig, p.sig) >= SAME_PLACE      # the same place, by what the picture looks like
+            else:
+                same = abs(c.luma - p.luma) <= SCENE_LUMA_JUMP
         if same and c.shot and p.shot:
             gap = (c.shot - (p.shot + dt.timedelta(seconds=p.length))).total_seconds()
             same = -5 <= gap <= SESSION_GAP and c.shot.astimezone(zone).date() == p.shot.astimezone(zone).date()
@@ -624,9 +640,12 @@ def _gather(folder: Path, srcs: list[str], cfg: Config, progress, cancel) -> _Fo
         # is picked up one by one below
         _say(progress, f"analyzing {len(missing)} clip{'s' if len(missing) > 1 else ''}")
         try:
-            many(folder, missing, cfg=cfg)
+            many(folder, missing, cfg=cfg, cancel=cancel if hasattr(cancel, "is_set") else None, errors={},
+                 progress=lambda done, total, src=None, step=None: _say(
+                     progress, f"analyzing {Path(src).name if src else ''} ({min(done + 1, total)} of {total})"))
         except Exception:
             pass
+        _check(cancel)
         missing = [s for s in missing if ai.load(folder / "cache", folder / s) is None]
     for n, s in enumerate(srcs):
         _check(cancel)

@@ -45,15 +45,29 @@ class Job:
         self.warnings: list[str] = []
         self.added: list[str] = []          # import jobs: project-relative paths brought in
         self.removed: list[str] = []        # the day picker: clips it took off the timeline
+        self.stage = ""                     # a job in stages (the first pass): download | analyze | plan | apply
+        self.info: dict = {}                # what a staged job's progress view shows (counts, the clip, ETA, the plan)
         self.cancel = threading.Event()
         self.started = time.time()
 
     def to_dict(self):
         return {k: getattr(self, k) for k in ("id", "kind", "project", "status", "progress", "secs", "message",
-                                                 "error", "output", "warnings", "added", "removed")} | {"elapsed": round(time.time() - self.started, 1)}
+                                                 "error", "output", "warnings", "added", "removed", "stage")} | {"info": dict(self.info), "elapsed": round(time.time() - self.started, 1)}
 
 
 JOBS: dict[str, Job] = {}
+
+
+def _eta_text(secs: float | None) -> str:
+    """'12 min left' / 'about a minute left' / '40 s left', for a job message."""
+    if secs is None:
+        return ""
+    if secs >= 90:
+        m = round(secs / 60)
+        return f"{m // 60} h {m % 60} min left" if m >= 60 else f"{m} min left"
+    if secs >= 50:
+        return "about a minute left"
+    return f"{max(5, int(round(secs / 5) * 5))} s left"
 
 
 def _run_job(job: Job, fn):
@@ -1121,9 +1135,14 @@ def create_app(cfg: Config) -> FastAPI:
                 print(f"[record] inset stream of {m['id']} could not be converted: {e}")
         p = load(p.name)
         marks = sorted(max(0.0, float(t)) for t in m.get("markers") or [])
+        punched = None
         if m["kind"] == "voiceover":
             at0 = max(0.0, float(m.get("at") or 0))
             new_id = p.add_voiceover(rel, at0, mic=str(m.get("mic") or "")).id
+            if m.get("punch"):   # narration mode: the take replaces what was narrated under it (same commit = one undo step)
+                fd = file_duration(p, rel)
+                if fd:
+                    punched = edits.punch_in(p, at0, at0 + fd, keep=new_id, file_duration=lambda r: file_duration(p, r))
             if marks:   # markers dropped while narrating go on the clips that were playing at the time
                 try:
                     layout = render.compute_layout(p)
@@ -1172,7 +1191,10 @@ def create_app(cfg: Config) -> FastAPI:
         part.unlink(missing_ok=True)
         ppart.unlink(missing_ok=True)
         (rec_dir(p) / f"{m['id']}.json").unlink(missing_ok=True)
-        return {"added": rel, "id": new_id, "markers": len(marks), "project": project_json(p)}
+        out = {"added": rel, "id": new_id, "markers": len(marks), "project": project_json(p)}
+        if m["kind"] == "voiceover" and m.get("punch"):
+            out["punched"] = punched
+        return out
 
     @app.post("/api/projects/{name}/record/start")
     def record_start(name: str, body: dict):
@@ -1183,7 +1205,8 @@ def create_app(cfg: Config) -> FastAPI:
              "add": bool(body.get("add", True)), "mime": mime, "ext": "mp4" if "mp4" in mime else "webm",
              "started": dt.datetime.now().isoformat(timespec="seconds"), "bytes": 0, "seq": 0, "markers": [],
              "name": str(body.get("name") or ""), "box": body.get("box") or None, "mic": str(body.get("mic") or "")[:80],
-             "cam": str(body.get("cam") or "")[:80]}     # the camera's device label, kept on the clip like a mic name
+             "cam": str(body.get("cam") or "")[:80],     # the camera's device label, kept on the clip like a mic name
+             "punch": bool(body.get("punch"))}           # narration mode: the take replaces the narration under it
         (rec_dir(p) / f"{rid}.part").write_bytes(b"")
         pb = body.get("pip")
         if isinstance(pb, dict):      # a second stream (the camera over a screen recording, or the other way round)
@@ -1362,6 +1385,70 @@ def create_app(cfg: Config) -> FastAPI:
             raise HTTPException(400, str(e))
         commit(p)
         return project_json(p) | {"new_id": v2.id}
+
+    # ---- narration mode (web/narrate.js): fit timelapses to the words over them, captions from the narration
+    @app.get("/api/projects/{name}/narration/fit")
+    def narration_fit_get(name: str):
+        from . import narration
+        p = load(name)
+        return {"suggestions": narration.fit_suggestions(p, lambda r: file_duration(p, r))}
+
+    @app.post("/api/projects/{name}/narration/fit")
+    def narration_fit(name: str, body: dict):
+        """Slow the timelapses whose narration runs past their end (all suggested, or `ids`): one undo step."""
+        from . import narration
+        p = load(name)
+        ids = body.get("ids")
+        done = narration.apply_fit(p, list(ids) if ids else None, lambda r: file_duration(p, r))
+        if done and p.extra.get("narration_captions"):
+            # burned-in captions follow the words: move the layers with their frames now, then lay the captions again
+            # (the words are cached, so no transcription) — all in this one commit
+            try:
+                edits.follow_content(Project.from_dict(yaml.safe_load(p.extra["__before"]) or {}, p.folder), p)
+                narration.burn_captions(p, narration.cues(narration.timeline_words(p, cfg, lambda r: file_duration(p, r))))
+            except Exception as e:
+                print(f"[narration] captions not moved: {e}")
+        commit(p)
+        return project_json(p) | {"fitted": done}
+
+    def captions_srt_path(p: Project) -> Path:
+        return p.out_dir / (Path(p.output_filename()).stem + ".srt")
+
+    @app.post("/api/projects/{name}/narration/captions")
+    def narration_captions(name: str, body: dict):
+        """Transcribe the narration (local Whisper, cached per take) into caption cues: an .srt beside the export,
+        and with `burn: true` caption overlays on the clips (replacing the ones made last time)."""
+        from . import narration
+        p = load(name)
+        try:
+            words = narration.timeline_words(p, cfg, lambda r: file_duration(p, r))
+        except Exception as e:
+            raise HTTPException(500, f"transcription failed: {e}")
+        cs = narration.cues(words)
+        p.out_dir.mkdir(parents=True, exist_ok=True)
+        captions_srt_path(p).write_text(narration.srt(cs))
+        burned = 0
+        if body.get("burn"):
+            burned = narration.burn_captions(p, cs)
+            commit(p)
+        return {"cues": cs, "words": len(words), "burned": burned, "srt_url": f"/api/projects/{p.name}/narration/captions.srt",
+                "project": project_json(p)}
+
+    @app.get("/api/projects/{name}/narration/captions.srt")
+    def narration_captions_srt(name: str):
+        p = load(name)
+        f = captions_srt_path(p)
+        if not f.exists():
+            raise HTTPException(404, "no captions yet")
+        return FileResponse(f, media_type="application/x-subrip", filename=f.name)
+
+    @app.delete("/api/projects/{name}/narration/captions")
+    def narration_captions_off(name: str):
+        from . import narration
+        p = load(name)
+        n = narration.unburn_captions(p)
+        commit(p)
+        return project_json(p) | {"removed": n}
 
     def music_rel(p: Project, file: str) -> str:
         """A song as a project-relative path: 'intro' is the configured intro song, a path inside the
@@ -1800,7 +1887,7 @@ def create_app(cfg: Config) -> FastAPI:
             pp.save()                         # only the waiting list changed: not an undo step
 
     if not getattr(ai, "_server_hooked", False):
-        media.AFTER_PREPARE.append(lambda p, rel: ai.analyze_async(p.folder, rel, cfg))
+        media.ON_LAND.append(lambda p, rel: ai.analyze_async(p.folder, rel, cfg))   # not after prepare: no proxy wait
         ai.AFTER.append(on_analyzed)
         ai._server_hooked = True
 
@@ -1891,6 +1978,48 @@ def create_app(cfg: Config) -> FastAPI:
             immich_cache.pop(f"{day.isoformat()}:1", None)
         return day_candidates(p, day)
 
+    def fetch_picked(p: Project, items: list[dict], job: Job, lo: float = 0.0, hi: float = 1.0,
+                     thumbs: bool = True) -> None:
+        """Download the picked Immich clips that aren't in the vlog yet (each item gets its `rel`), note where
+        each came from (chrono.note_source: its shot time) and start preparing it (prepare_async). Progress
+        runs from `lo` to `hi` by bytes; job.info gets {done, total, bytes, total_bytes, current, eta}."""
+        todo = [it for it in items if not it["rel"]]
+        if not todo:
+            return
+        im = immich()
+        total = sum(int(it.get("size") or 0) or 1 for it in todo)
+        got, t0 = 0, time.time()
+        info = job.info
+        info.update(done=0, total=len(todo), bytes=0, total_bytes=total)
+        for i, it in enumerate(todo):
+            if job.cancel.is_set():
+                raise RuntimeError("cancelled")
+            size = int(it.get("size") or 0) or 1
+            info["current"] = {"name": it["filename"], "thumb_url": it.get("thumb_url"), "duration": it.get("duration"),
+                               "local": it.get("local")}
+            job.message = f"Downloading clip {i + 1} of {len(todo)} ({it['filename']})"
+
+            def tick(n, base=got, size=size, k=i + 1, fname=it["filename"]):
+                now = base + min(size, n)
+                el = time.time() - t0
+                eta = (total - now) / (now / el) if now > 0 and el > 2 else None
+                info.update(bytes=now, eta=eta)
+                job.progress = lo + (hi - lo) * now / total
+                job.message = f"Downloading clip {k} of {len(todo)} ({fname})" + (f" — {_eta_text(eta)}" if eta else "")
+            path = im.download(it["id"], p.clips_dir, it["filename"], progress=tick, cancel=job.cancel)
+            got += size
+            info.update(done=i + 1, bytes=got)
+            job.progress = lo + (hi - lo) * got / total
+            it["rel"] = f"clips/{path.name}"
+            chrono.note_source(p.folder, it["rel"], immich=it["id"], shot=it["shot"], device=it["device"],
+                               size=path.stat().st_size)
+            if thumbs:
+                try:
+                    media.make_thumbnail(p, it["rel"])
+                except Exception as e:
+                    print(f"[day] thumbnail failed for {it['rel']}: {e}")
+            media.prepare_async(p, it["rel"])
+
     @app.post("/api/projects/{name}/day/apply")
     def apply_day(name: str, body: dict):
         """The picker's decision: {date, picked: [keys], remove_unpicked: true, trim?: false}. Downloads the
@@ -1911,22 +2040,7 @@ def create_app(cfg: Config) -> FastAPI:
         job = Job("import", name)
 
         def work(job: Job):
-            todo = [it for it in picked if not it["rel"]]
-            im = immich() if todo else None
-            for i, it in enumerate(todo):
-                if job.cancel.is_set():
-                    raise RuntimeError("cancelled")
-                job.message = f"downloading {it['filename']} ({i + 1}/{len(todo)})"
-                job.progress = i / max(1, len(todo))
-                path = im.download(it["id"], p.clips_dir, it["filename"])
-                it["rel"] = f"clips/{path.name}"
-                chrono.note_source(p.folder, it["rel"], immich=it["id"], shot=it["shot"], device=it["device"],
-                                   size=path.stat().st_size)
-                try:
-                    media.make_thumbnail(p, it["rel"])
-                except Exception as e:
-                    print(f"[day] thumbnail failed for {it['rel']}: {e}")
-                media.prepare_async(p, it["rel"])
+            fetch_picked(p, picked, job)
             job.message = "putting them in order"
             pp = load(name)
             on_tl = {s.src for s in pp.timeline if s.kind == "clip"}
@@ -1945,6 +2059,181 @@ def create_app(cfg: Config) -> FastAPI:
             autocut_added(pp, new_ids)
             commit(pp)
             job.removed = sorted(gone)
+            job.message = "done"
+
+        return _run_job(job, work).to_dict()
+
+    # ------------------------------------------------------------------ the first pass: a week of footage → a vlog
+    def picked_items(p: Project, days: list[dict]) -> list[dict]:
+        """The picker's picks over several days ({date, picked: [keys]}), as candidate items in shooting order
+        (each day looked up in parallel; the Immich searches are cached)."""
+        from concurrent.futures import ThreadPoolExecutor
+        dates = []
+        for dd in days:
+            try:
+                dates.append((dt.date.fromisoformat(dd["date"]), set(dd.get("picked") or [])))
+            except (KeyError, TypeError, ValueError):
+                raise HTTPException(400, f"not a day: {dd!r}")
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(dates)))) as ex:
+            found = list(ex.map(lambda d: day_candidates(p, d[0]), dates))
+        out, seen = [], set()
+        for (_, keys), cands in zip(dates, found):
+            for it in cands["items"]:
+                ident = it["rel"] or it["key"]
+                if it["key"] in keys and it["key"] not in seen and ident not in seen:
+                    seen |= {it["key"], ident}
+                    out.append(it)
+        out.sort(key=lambda it: (it.get("shot") or "9", it["filename"] or ""))
+        return out
+
+    def analyze_picked(p: Project, items: list[dict], job: Job, lo: float, hi: float) -> dict:
+        """Analyze every picked clip (ai.analyze_many when there is one, else one at a time on the AI worker),
+        with progress from `lo` to `hi`, a message like "Looking at clip 34 of 118 (IMG_7855) — 12 min left"
+        and job.info {done, total, current, eta}. Returns {rel: analysis}."""
+        av = ai.available(cfg)
+        if not av["ok"]:
+            job.warnings.append(f"The footage wasn't analyzed ({av['why']}): the plan only knows lengths and times")
+            return {}
+        rels = [it["rel"] for it in items]
+        by_rel = {it["rel"]: it for it in items}
+        dur = {r: float(by_rel[r].get("duration") or 0) or 1.0 for r in rels}
+        cached = {r for r in rels if ai.load(p.cache_dir, p.resolve(r)) is not None}
+        todo_secs = sum(dur[r] for r in rels if r not in cached) or 1.0
+        info, t0 = job.info, time.time()
+        info.update(done=0, total=len(rels), cached=len(cached), eta=None, bytes=None, total_bytes=None)
+
+        def prog(done, total, cur=None, step=""):
+            done = max(0, min(int(done), len(rels)))
+            # clips are reported in the order given: the work so far is the uncached footage before `done`
+            secs = sum(dur[r] for r in rels[:done] if r not in cached)
+            el = time.time() - t0
+            eta = (todo_secs - secs) / (secs / el) if secs > 0 and el > 3 else None
+            frac = secs / todo_secs if todo_secs > 1 else done / max(1, len(rels))
+            job.progress = lo + (hi - lo) * min(1.0, frac)
+            it = by_rel.get(cur) or (by_rel.get(rels[done]) if done < len(rels) else None)
+            n = min(len(rels), done + (0 if done >= len(rels) else 1))
+            info.update(done=done, total=total or len(rels), eta=eta, step=step or "",
+                        current={"name": it["filename"], "thumb_url": it.get("thumb_url"), "duration": it.get("duration"),
+                                 "local": it.get("local")} if it else None)
+            name = f" ({Path(it['filename']).stem})" if it and it.get("filename") else ""
+            job.message = f"Looking at clip {n} of {len(rels)}{name}" + (f" — {_eta_text(eta)}" if eta else "")
+
+        prog(0, len(rels))
+        many = getattr(ai, "analyze_many", None)
+        if many:
+            return many(p.folder, rels, cfg=cfg, progress=prog, cancel=job.cancel) or {}
+        # fallback until analyze_many exists: one clip at a time on ai.py's single worker, so a clip the
+        # background analysis (prepare → analyze_async) is already on is never done twice at once
+        out, failed = {}, []
+        for i, r in enumerate(rels):
+            if job.cancel.is_set():
+                raise RuntimeError("cancelled")
+            prog(i, len(rels), r, "")
+            try:
+                out[r] = ai._pool.submit(ai.analyze, p.folder, r, None, cfg, False,
+                                         lambda s, i=i, r=r: prog(i, len(rels), r, s)).result()
+            except Exception as e:
+                why = (str(e).strip().splitlines() or [type(e).__name__])[-1][:160]
+                failed.append((Path(r).name, why))
+        prog(len(rels), len(rels))
+        if failed:
+            names = ", ".join(n for n, _ in failed[:3]) + (f" and {len(failed) - 3} more" if len(failed) > 3 else "")
+            job.warnings.append(f"{len(failed)} clip{'s' if len(failed) > 1 else ''} couldn't be analyzed ({names}): {failed[0][1]}")
+        return out
+
+    def creep(job: Job, lo: float, hi: float, expect: float) -> threading.Event:
+        """Move the progress bar from `lo` toward `hi` while a step that can't report progress runs."""
+        stop, t0 = threading.Event(), time.time()
+
+        def run():
+            import math
+            while not stop.wait(0.5):
+                job.progress = max(job.progress, lo + (hi - lo) * (1 - math.exp(-(time.time() - t0) / expect)) * 0.97)
+        threading.Thread(target=run, daemon=True).start()
+        return stop
+
+    @app.post("/api/projects/{name}/firstpass")
+    def first_pass(name: str, body: dict):
+        """Make the vlog's first cut from the picked footage, for Kris to narrate over.
+        Body {days: [{date, picked: [keys]}], minutes: 10, prompt: "", engine: "claude" | "local" | "auto"}.
+        A job of kind `firstpass` in stages (job.stage, job.info.stages): download the missing picked clips →
+        analyze them all → planner.make_plan → planner.apply_plan + commit (one undo step) → a preview render
+        (job.info.render_job). job.info.plan = the plan's title, summary, length, engine and warnings."""
+        for j in JOBS.values():
+            if j.project == name and j.kind == "firstpass" and j.status == "running":
+                return j.to_dict()            # already making one: join it
+        p = load(name)
+        items = picked_items(p, body.get("days") or [])
+        if not items:
+            raise HTTPException(400, "nothing picked")
+        minutes = min(60.0, max(1.0, float(body.get("minutes") or 10)))
+        prompt = str(body.get("prompt") or "").strip()[:2000]
+        engine = body.get("engine") if body.get("engine") in ("claude", "local") else "local"   # Claude only when asked
+        job = Job("firstpass", name)
+        todo = [it for it in items if not it["rel"]]
+        # how much of the bar each stage gets: downloads by bytes, analysis by footage; no downloads → none
+        weights = {"download": 0.30 if todo else 0.0, "analyze": 0.50, "plan": 0.15, "apply": 0.05}
+        tot, acc, stages = sum(weights.values()), 0.0, []
+        labels = {"download": "Bringing the clips over", "analyze": "Watching the footage", "plan": "Planning the cut",
+                  "apply": "Onto the timeline"}
+        for k, w in weights.items():
+            if w or k != "download":
+                stages.append({"key": k, "label": labels[k], "lo": round(acc / tot, 4), "hi": round((acc + w) / tot, 4)})
+            acc += w
+        rng = {s["key"]: (s["lo"], s["hi"]) for s in stages}
+        job.info.update(stages=stages, clips=len(items), footage=round(sum(float(it.get("duration") or 0) for it in items), 1),
+                        to_download=len(todo), minutes=minutes, engine=engine, prompt=prompt)
+
+        def stage(k: str):
+            if job.cancel.is_set():
+                raise RuntimeError("cancelled")
+            job.stage = k
+            job.info.update(stage_started=time.time(), current=None, done=0, eta=None, step="")
+            job.progress = rng[k][0]
+
+        def work(job: Job):
+            if todo:
+                stage("download")
+                fetch_picked(p, items, job, *rng["download"], thumbs=False)
+                job.added = [it["rel"] for it in todo]
+            stage("analyze")
+            analyze_picked(p, items, job, *rng["analyze"])
+            stage("plan")
+            from . import planner             # the edit planner (planner.py)
+            rels = [it["rel"] for it in items]
+            job.info.update(current=None, eta=None)
+
+            def say(text):
+                job.message = str(text)
+                job.info["step"] = str(text)
+            say("Planning the cut" + (" with Claude" if engine == "claude" else ""))
+            stop = creep(job, *rng["plan"], expect=40.0 if engine != "local" else 8.0)
+            try:
+                try:
+                    plan = planner.make_plan(p.folder, rels, minutes * 60.0, prompt=prompt, engine=engine, cfg=cfg,
+                                             progress=say, cancel=job.cancel)
+                except Exception as e:
+                    if job.cancel.is_set() or engine == "local":
+                        raise
+                    job.warnings.append(f"Claude couldn't plan it ({str(e)[-160:]}): the quick planner made this one")
+                    say("Planning the cut on this machine")
+                    plan = planner.make_plan(p.folder, rels, minutes * 60.0, prompt=prompt, engine="local", cfg=cfg,
+                                             progress=say, cancel=job.cancel)
+            finally:
+                stop.set()
+            stage("apply")
+            job.message = "Putting it on the timeline"
+            pp = load(name)
+            planner.apply_plan(pp, plan, keep_intro=True)
+            commit(pp)                        # the whole first pass is one undo step
+            d = plan.to_dict()
+            job.info["plan"] = {k: v for k, v in d.items() if k != "pieces"} | {"pieces": len(d.get("pieces") or [])}
+            job.warnings += [w for w in (d.get("warnings") or []) if w not in job.warnings]
+            job.progress = rng["apply"][1]
+            try:
+                job.info["render_job"] = start_render(name, "preview")["id"]
+            except Exception as e:            # the cut is made; the preview can be rendered by hand
+                job.warnings.append(f"The preview didn't start: {e}")
             job.message = "done"
 
         return _run_job(job, work).to_dict()
