@@ -29,6 +29,8 @@
     vlog image PROJECT pic.jpg --at 0:12 [--for 3] [--size full|large|half|small] [--pos tr]   picture over the video
     vlog analyze PROJECT [--force]           local AI: people in frame, motion, speech (cached per clip)
     vlog autocut PROJECT [sN...]             cut the stretches with nobody in frame and nothing said
+    vlog firstpass PROJECT [--minutes 10] [--prompt "more of the cabinet"] [--engine auto|local|claude] [--dry-run] [--all] [--last]
+                                             plan a first cut from the footage (talk at 1×, work as timelapses) and put it on the timeline
     vlog show PROJECT                        print the timeline
     vlog preview PROJECT [--open]            fast half-res render -> out/preview.mp4
     vlog render PROJECT [--open]             full-quality render -> out/<title>.mp4
@@ -700,6 +702,37 @@ def cmd_autocut(cfg, a):
     print(f"cut {fmt_time(sum(r['removed'] for r in reports))} in all" if reports else "nothing to cut")
 
 
+def cmd_firstpass(cfg, a):
+    """The first-pass edit (planner.py): the clips on the timeline (plus those the last plan used; every clip in
+    clips/ when the timeline has none, or with --all) are analyzed, planned to about --minutes, printed, and put
+    on the timeline after the intro cards as one undo step (unless --dry-run)."""
+    from . import planner
+    from .server import HISTORY
+    p = _project(cfg, a.project)
+    t0 = __import__("time").time()
+    if a.last:
+        plan = planner.load_plan(p.folder)
+        if not plan:
+            sys.exit("this vlog has no plan yet (run vlog firstpass without --last)")
+    else:
+        srcs = planner.project_sources(p, every=a.all)
+        if not srcs:
+            sys.exit("no clips in this vlog yet")
+        plan = planner.make_plan(p.folder, srcs, a.minutes * 60, prompt=a.prompt or "", engine=a.engine, cfg=cfg,
+                                 progress=lambda s: print(f"  … {s}", flush=True), model=a.model)
+    print(planner.plan_text(plan))
+    print(f"({plan.engine} plan in {__import__('time').time() - t0:.1f}s)")
+    if a.dry_run:
+        print("dry run: the timeline is unchanged (the plan is in cache/plan.json)")
+        return
+    p = Project.load(p.folder)            # the analysis may have taken a while: start from what is on disk now
+    before = p.path.read_text()
+    ids = planner.apply_plan(p, plan)
+    p.save()
+    HISTORY.push(p, before)
+    print(f"put {len(ids)} pieces on the timeline (vlog undo {p.name} takes it back)")
+
+
 def cmd_show(cfg, a):
     p = _project(cfg, a.project)
     layout = render.compute_layout(p)
@@ -882,6 +915,7 @@ def main(argv=None):
     s = sub.add_parser("undo"); s.add_argument("project", nargs="?"); s.set_defaults(fn=cmd_undo)
     s = sub.add_parser("redo"); s.add_argument("project", nargs="?"); s.set_defaults(fn=lambda c, a: cmd_undo(c, a, True))
     s = sub.add_parser("show"); s.add_argument("project", nargs="?"); s.set_defaults(fn=cmd_show)
+    s = sub.add_parser("firstpass", help="plan a first cut from the footage: talk kept, work timelapsed, about --minutes long"); s.add_argument("project", nargs="?"); s.add_argument("--minutes", type=float, default=10.0); s.add_argument("--prompt", help="what to focus on, for the Claude engine (\"more of the cabinet, less driving\")"); s.add_argument("--engine", choices=["auto", "local", "claude"], default="auto"); s.add_argument("--model", help="Claude model (default opus)"); s.add_argument("--all", action="store_true", help="plan from every clip in clips/, not just the timeline's"); s.add_argument("--dry-run", action="store_true", help="print the plan, leave the timeline alone"); s.add_argument("--last", action="store_true", help="put the last plan (cache/plan.json) on the timeline again instead of planning"); s.set_defaults(fn=cmd_firstpass)
     s = sub.add_parser("analyze", help="local AI: who is in frame, what is said"); s.add_argument("project", nargs="?"); s.add_argument("--force", action="store_true"); s.set_defaults(fn=cmd_analyze)
     s = sub.add_parser("autocut", help="cut the stretches with nobody in frame"); s.add_argument("project", nargs="?"); s.add_argument("ids", nargs="*"); s.set_defaults(fn=cmd_autocut)
     for name, mode in (("preview", "preview"), ("render", "final")):
