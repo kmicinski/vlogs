@@ -312,7 +312,8 @@ Since 2026-11-26 the app is hosted on the `sonic` server and Kris uses it from t
 - Picker (`web/picker.js`, `GET /api/projects/{name}/day?date=`, `POST .../day/apply {days: [{date, picked}],
   remove_unpicked, trim}`, `POST .../sort`, `GET /api/immich/video/{id}` Range proxy for hover scrubbing).
   Clips used in another vlog start unpicked ("used Nov 24"); clips < 1 s too. Apply = download, add in order,
-  take unpicked ones off the timeline: one undo step. Keys: arrows, Space, Enter (closer look), A / ⇧A, [ ], ⌘⏎.
+  take unpicked ones off the timeline: one undo step. Keys: arrows, Space, Enter (closer look), A / ⇧A, [ ], ⌘⏎,
+  W day/week, F first pass.
 - `ai.py` (optional extra `uv sync --extra ai` — a plain `uv sync` REMOVES torch/whisper/ultralytics; models via
   `scripts/get-ai-models.sh` into config `ai_models_dir`): per clip `cache/<name>.ai.json` = samples ~1/s
   `[t, people, area, conf, luma, sharp, motion]` (YOLO yolo11s on keyframes) + Whisper large-v3-turbo words.
@@ -324,6 +325,26 @@ Since 2026-11-26 the app is hosted on the `sonic` server and Kris uses it from t
   before its analysis exists); a clip with nobody in it is removed. Events go to `ai.log` (GUI toast); one undo step.
   Clips with a pip or overlays are left alone. CLI `vlog analyze PROJ`, `vlog autocut PROJ [sN...]`.
   Speed: ~17-20x realtime per clip (frames dominate; Whisper on GPU is seconds).
+- Week flow ("take the week's footage, make a vlog I only narrate"): a week vlog is named after its first day,
+  `2026-11-21-week` (sorts with the day vlogs; `2026-W48` also works), titled "Week of Nov 21". `openPicker({start,
+  end})` / `openPicker()` on a week vlog / W in the picker = week mode: one grid, a sticky header per day ("Monday,
+  Nov 23 · 19 videos · 43 min", All/None per day), gaps > 1 h as cells in the flow, a 7-day strip in the top bar
+  (click = scroll there), `[ ]` move a week; days are fetched in parallel (`GET /day` each, Immich searches cached
+  60 s). In week mode actions cover the week on screen; in day mode the day plus days whose picks changed
+  (`PK.touched`). Picker state uses uids `"<date>|<key>"` (`PK.flat`, `PK.byU`). F (or "✦ Make first pass") opens
+  the panel: length 3–20 min, "anything to focus on or skip?", Smart (Claude) / Quick (local) (localStorage
+  `kv.fpEngine`, `kv.fpMinutes`, `kv.fpPrompt`) → `POST /api/projects/{name}/firstpass {days: [{date, picked}],
+  minutes, prompt, engine: claude|local|auto}` → a `Job` of kind `firstpass` with `job.stage` (download | analyze |
+  plan | apply) and `job.info` (`stages` [{key, label, lo, hi}], `clips`, `footage`, `current` {name, thumb_url,
+  duration, local}, `done`/`total`, `bytes`/`total_bytes`, `eta`, `step`, at the end `plan` {title, summary,
+  engine, target, total, warnings, pieces} and `render_job`). Stages: `fetch_picked` (the shared downloader, also
+  used by `day/apply`; `Immich.download(progress=, cancel=)`) → `analyze_picked` (`ai.analyze_many` when it exists,
+  else `ai.analyze` per clip on `ai._pool`) → `planner.make_plan` (Claude failing falls back to local with a
+  warning) → `planner.apply_plan` + `commit` (one undo step) → `start_render(name, "preview")`. The progress view
+  (stages, the clip being looked at, a reel, ETA) minimizes to the job bar (Esc; a click on the bar reopens it,
+  `fpReattach` after a reload); when done the picker closes and a result card shows the plan; N narrates
+  (`openNarrate()` if present, else `openRecorder('voiceover')`). New vlog sheet: "This week's footage" / "One
+  day" (`kv.newKind`), also on the welcome screen.
 - Dev sandbox: `KRISVIDEOS_CONFIG_DIR=/mnt/nvme2tb/kmicinski/kv-dev` (own config + vlogs, real Immich, test clips in
   `raw/`), headless Chromium for UI checks in `kv-dev/pw` (Playwright, `PLAYWRIGHT_BROWSERS_PATH=kv-dev/pw/browsers`).
 
@@ -332,7 +353,8 @@ Since 2026-11-26 the app is hosted on the `sonic` server and Kris uses it from t
   booth (`#narr`, CSS block "narration mode" at the end of style.css). The live player's `#playerBox` is moved into
   it (and back on close); app.js hooks `LIVE = {noVoice, duck, forceLive}`: the booth always plays the live timeline
   (never the rendered preview, which has the old narration baked in), and while a take records the narration
-  layers are silent (`AUD.sync` skips `kind != clip`) and clip sound is ducked as if narration played.
+  layers are silent (`AUD.sync` skips `kind != clip`) and clip sound is ducked as if narration played; `jobDone` hands a
+  finished render to `nrJobDone` (no `seek(0)` under a take: the first pass starts a preview, then Kris narrates).
   Teleprompter = the current segment's `note` big (title cards show their text; a clip with no note says so), the
   next two dimmed, a progress bar per segment with its narrated parts in green; a strip of the whole vlog
   (timelapses hatched, narration green, the take being recorded red); a take log; L/R peak meter with CLIP LED and

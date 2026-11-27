@@ -137,8 +137,10 @@ async function openProject(name) {
     const run = (await api('GET', '/api/jobs')).find(j => j.status === 'running' && j.project === name && (j.kind === 'render' || j.kind === 'preview'));
     if (run) watchJob(run, jobDone(run.kind, 0));
   } catch { }
+  if (typeof fpReattach === 'function') fpReattach(name);     // a first pass still running (picker.js)
 }
-const jobDone = (kind, t) => async () => { await refresh(); if (kind === 'preview') { seek(t, true); toast('Preview ready — the player now shows the real mix'); } else toast('Export complete'); };
+const jobDone = (kind, t) => async () => { if (typeof nrJobDone === 'function' && nrJobDone(kind)) return;   // the narration booth is open: it takes the news without moving the playhead
+  await refresh(); if (kind === 'preview') { seek(t, true); toast('Preview ready — the player now shows the real mix'); } else toast('Export complete'); };
 function setProject(p) {
   P = p;
   for (const id of [...SELS]) if (!P.timeline.some(s => s.id === id) && !(P.voiceovers || []).some(v => v.id === id)) SELS.delete(id);
@@ -1508,6 +1510,7 @@ function renderMusicInspector(el, close) {
 $('#pickBtn').onclick = () => openPicker();
 $('#addBtn').onclick = e => popover(e.currentTarget, [
   { label: "Pick the day's clips…", k: 'P', fn: () => openPicker() },
+  { label: "This week's footage → first pass…", fn: () => openPicker({}) },
   { label: 'Put clips in shooting order', fn: () => guard(async () => { const r = await api('POST', `/api/projects/${P.name}/sort`); setProject(r); toast(r.moved ? 'Clips are in the order they were shot (⌘Z undoes)' : 'Already in shooting order'); }) },
   { label: 'From Immich (any clip)…', fn: () => openLibrary('immich') },
   { label: 'From files…', fn: () => openLibrary('files') },
@@ -2239,18 +2242,18 @@ function trimKey(e) {
 function watchJob(j, onDone) {
   job = j; const bar = $('#jobBar'); bar.classList.remove('hidden'); $('#doneBar').classList.add('hidden');
   $('#renderPreviewBtn').disabled = $('#exportBtn').disabled = true; clearInterval(pollTimer);
-  const label = { preview: 'Rendering preview', render: 'Exporting', import: 'Importing' }[j.kind] || j.kind;
+  const label = { preview: 'Rendering preview', render: 'Exporting', import: 'Importing', firstpass: 'First pass' }[j.kind] || j.kind;
   const t0 = Date.now();
   pollTimer = setInterval(async () => {
     try { j = await api('GET', `/api/jobs/${j.id}`); } catch { return; }
-    const pct = Math.round(j.progress * 100); const el = (Date.now() - t0) / 1000; const eta = j.progress > 0.05 ? Math.round(el / j.progress - el) : null;
+    const pct = Math.round(j.progress * 100); const el = (Date.now() - t0) / 1000; const eta = j.progress > 0.05 && j.kind !== 'firstpass' ? Math.round(el / j.progress - el) : null;   // a first pass says its own
     $('#jobBar .fill').style.width = `${pct}%`;
     $('#jobBar .msg').textContent = `${label} · ${pct}%${eta != null && eta > 1 ? ` · about ${eta}s left` : ''}${j.message ? ' · ' + j.message : ''}`;
     if (j.status !== 'running') {
       clearInterval(pollTimer); job = null; bar.classList.add('hidden'); $('#renderPreviewBtn').disabled = $('#exportBtn').disabled = false;
       if (j.status === 'error') toast(`${label} failed: ${j.error.split('\n').slice(-2).join(' ')}`, true);
       else if (j.status === 'cancelled') toast('Cancelled');
-      else { (j.warnings || []).forEach(w => toast(w, true)); if (onDone) await onDone(j); }
+      else { if (j.kind !== 'firstpass') (j.warnings || []).forEach(w => toast(w, true)); if (onDone) await onDone(j); }   // a first pass shows its warnings in its result
     }
   }, 400);
 }
@@ -2371,20 +2374,54 @@ function renameSheet() {
     toast(`Now “${r.project.title}”${r.name !== P.name ? ` in ${r.name}` : ''}`);
   });
 }
-$('#welcomeNew').onclick = newProjectSheet;
-async function newProjectSheet() {
-  const today = new Date().toISOString().slice(0, 10);
+$('#welcomeNew').onclick = () => newProjectSheet('day');
+$('#welcomeWeek').onclick = () => newProjectSheet('week');
+/* New vlog: "This week's footage" (a vlog named after the week's first day, "2026-11-21-week", titled "Week of
+   Nov 21"; opens the picker on the whole week, where F makes the first pass) or "One day" (the daily vlog).
+   The choice is remembered (kv.newKind). */
+async function newProjectSheet(kind) {
+  kind = kind === 'week' || kind === 'day' ? kind : lsGet('kv.newKind', 'week');
+  const today = todayIso();
   const imm = await api('GET', '/api/immich/status').catch(() => ({ ok: false }));
-  sheet(`<h2>New vlog</h2>${field('Date / folder', `<input id="m_n" type="text" value="${today}">`)}${field('Title', `<input id="m_t" type="text" placeholder="${new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}">`)}
+  let wk = pkDefaultWeek();
+  const dayTitle = new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+  sheet(`<h2>New vlog</h2>
+    <div class="np-kinds">
+      <button class="np-kind" data-k="week"><i class="np-ic"><svg viewBox="0 0 22 18" width="22" height="18"><rect x="1" y="1" width="20" height="16" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.6"/>${[3, 5, 2, 6, 7, 4, 5].map((h, k) => `<rect x="${3.6 + k * 2.2}" y="${13 - h}" width="1.4" height="${h}" rx=".7" fill="currentColor"/>`).join('')}</svg></i><b>This week's footage</b><span id="np_wk"></span><em>Everything from the week, cut into one vlog you narrate over</em></button>
+      <button class="np-kind" data-k="day"><i class="np-ic"><svg viewBox="0 0 22 18" width="22" height="18"><circle cx="11" cy="9" r="3.6" fill="currentColor"/><g stroke="currentColor" stroke-width="1.6" stroke-linecap="round">${[0, 1, 2, 3, 4, 5, 6, 7].map(k => { const a = k * Math.PI / 4, c = Math.cos(a), s = Math.sin(a); return `<line x1="${(11 + 5.8 * c).toFixed(1)}" y1="${(9 + 5.8 * s).toFixed(1)}" x2="${(11 + 7.6 * c).toFixed(1)}" y2="${(9 + 7.6 * s).toFixed(1)}"/>`; }).join('')}</g></svg></i><b>One day</b><span>${esc(dayTitle)}</span><em>The daily vlog: pick that day's clips</em></button>
+    </div>
+    <div class="np-week" id="np_wrow"><button class="iconbtn" id="np_prev" title="A week earlier">‹</button><span id="np_wlbl"></span><button class="iconbtn" id="np_next" title="A week later">›</button></div>
+    ${field('Folder', `<input id="m_n" type="text" value="${today}">`)}${field('Title', `<input id="m_t" type="text" placeholder="${esc(dayTitle)}">`)}
     <div class="check"><input type="checkbox" id="m_o" checked><label for="m_o">Start with the intro (masthead → black → date card)</label></div>
-    <div class="check"><input type="checkbox" id="m_i" ${imm.ok ? 'checked' : 'disabled'}><label for="m_i">Pick that day's clips${imm.ok ? '' : ' <span class="muted">(Immich not connected)</span>'}</label></div>
+    <div class="check" id="m_irow"><input type="checkbox" id="m_i" ${imm.ok ? 'checked' : 'disabled'}><label for="m_i"><span id="m_ilbl">Pick that day's clips</span>${imm.ok ? '' : ' <span class="muted">(Immich not connected)</span>'}</label></div>
     <div class="foot"><button class="pill" data-close>Cancel</button><button class="pill primary" id="s_ok">Create</button></div>`);
+  let typed = false;
+  $('#m_n').oninput = $('#m_t').oninput = () => { typed = true; };
+  const paint = () => {
+    $$('.np-kind').forEach(b => b.classList.toggle('on', b.dataset.k === kind));
+    $('#np_wrow').classList.toggle('hidden', kind !== 'week');
+    const lbl = pkRangeLabel(wk.start, wk.end);
+    $('#np_wk').textContent = lbl; $('#np_wlbl').textContent = lbl;
+    $('#m_ilbl').textContent = kind === 'week' ? "Pick the week's clips (then F makes the first pass)" : "Pick that day's clips";
+    $('#s_ok').textContent = kind === 'week' ? 'Create and pick the week' : 'Create';
+    if (!typed) {
+      $('#m_n').value = kind === 'week' ? pkWeekName(wk.start) : today;
+      $('#m_t').value = ''; $('#m_t').placeholder = kind === 'week' ? pkWeekTitle(wk.start) : dayTitle;
+    }
+  };
+  $$('.np-kind').forEach(b => b.onclick = () => { kind = b.dataset.k; lsSet('kv.newKind', kind); typed = false; paint(); });
+  $('#np_prev').onclick = () => { wk = { start: pkShift(wk.start, -7), end: pkShift(wk.end, -7) }; typed = false; paint(); };
+  $('#np_next').onclick = () => { wk = { start: pkShift(wk.start, 7), end: pkShift(wk.end, 7) }; typed = false; paint(); };
+  paint();
   $('#s_ok').onclick = () => guard(async () => {
     const trim = trimOnImport();
     const pick = $('#m_i') && $('#m_i').checked;
-    const r = await api('POST', '/api/projects', { name: $('#m_n').value, title: $('#m_t').value || null, opening: $('#m_o').checked, pull_immich: false, trim });
+    const week = kind === 'week';
+    const title = $('#m_t').value.trim() || (week ? pkWeekTitle(wk.start) : null);
+    const r = await api('POST', '/api/projects', { name: $('#m_n').value.trim(), title, opening: $('#m_o').checked, pull_immich: false, trim });
     closeSheet(); await loadProjects(r.project.name);
-    if (pick) openPicker(/^\d{4}-\d\d-\d\d$/.test(r.project.name) ? r.project.name : r.project.date);
+    if (week && pick) openPicker({ start: wk.start, end: wk.end });
+    else if (pick) openPicker(/^\d{4}-\d\d-\d\d$/.test(r.project.name) ? r.project.name : r.project.date);
   });
 }
 $('#helpBtn').onclick = showHelp;

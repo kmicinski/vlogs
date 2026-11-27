@@ -326,6 +326,13 @@ function nrApply(p) {
   const t = T; setProject(p); T = t; seek(t, true);
   nrRenderStrip();
 }
+// a render finishing while the booth is open (e.g. the first pass's preview): never move the playhead under a take
+function nrJobDone(kind) {
+  if (!NR.open) return false;
+  api('GET', `/api/projects/${P.name}`).then(nrApply).catch(() => { });
+  toast(kind === 'preview' ? 'Preview rendered (it plays in the editor; the booth plays the live timeline)' : 'Export complete');
+  return true;
+}
 // R: record the current segment again. Just after a segment ended (the playhead in the first moment of the next
 // one, where a pause usually leaves it), "this segment" is the one that was just narrated.
 function nrRedo() {
