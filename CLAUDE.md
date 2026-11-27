@@ -299,6 +299,34 @@ Since 2026-11-26 the app is hosted on the `sonic` server and Kris uses it from t
   makes `KrisVideos.app` and `Record Vlog.app`, chromeless Chrome windows on those URLs. When Kris wants recording
   even faster, this is the path to shorten.
 
+## Day picker, shooting order, local AI (added 2026-11-27)
+- `chrono.py`: `shot_at` gives each clip one UTC shot time, trusting in order Immich's fileCreatedAt (kept in
+  `cache/sources.json` by `note_source` when a clip comes from Immich), Apple's `com.apple.quicktime.creationdate`
+  (has its offset), a date+time in the file name (local wall time in config `timezone`, default this machine's zone
+  *by name*), `creation_time` (read as local wall time for GoPro/DJI/Insta360, which write local time labelled UTC),
+  then the file date (`how: file`, shown as "time?"). Config `clock_offsets: {device: seconds}` fixes a camera whose
+  clock is off. `used_index(root, exclude)` = which other vlogs' timelines use a clip (keys `immich:<id>` and
+  `file:<name>:<size>`). `insert_index` / `sort_timeline` keep clips in shooting order; a title card stays with
+  the clip after it, the intro stays first. Every add path (picker, drop, files, Immich library, trimmer queue)
+  inserts in shooting order; recordings still go at the playhead.
+- Picker (`web/picker.js`, `GET /api/projects/{name}/day?date=`, `POST .../day/apply {days: [{date, picked}],
+  remove_unpicked, trim}`, `POST .../sort`, `GET /api/immich/video/{id}` Range proxy for hover scrubbing).
+  Clips used in another vlog start unpicked ("used Nov 24"); clips < 1 s too. Apply = download, add in order,
+  take unpicked ones off the timeline: one undo step. Keys: arrows, Space, Enter (closer look), A / ⇧A, [ ], ⌘⏎.
+- `ai.py` (optional extra `uv sync --extra ai` — a plain `uv sync` REMOVES torch/whisper/ultralytics; models via
+  `scripts/get-ai-models.sh` into config `ai_models_dir`): per clip `cache/<name>.ai.json` = samples ~1/s
+  `[t, people, area, conf, luma, sharp, motion]` (YOLO yolo11s on keyframes) + Whisper large-v3-turbo words.
+  CTranslate2 needs CUDA 12 cuBLAS/cuDNN from the nvidia-*-cu12 wheels (`_cuda12_libs` preloads them; torch is
+  CUDA 13). `empty_spans` = nobody in frame and nothing said for ≥ `ai_min_gap` (3 s), padded 0.5 s;
+  `keep_ranges`, `summary`, `activity` (5-s footage log rows) derive from the raw signals.
+- Auto-cut: `media.prepare_async` → `ai.analyze_async` (one GPU worker) → `on_analyzed` (server) →
+  `ai.autocut_ready` cuts segments listed in project.yaml `ai.pending` (set by `autocut_new` when a clip is added
+  before its analysis exists); a clip with nobody in it is removed. Events go to `ai.log` (GUI toast); one undo step.
+  Clips with a pip or overlays are left alone. CLI `vlog analyze PROJ`, `vlog autocut PROJ [sN...]`.
+  Speed: ~17-20x realtime per clip (frames dominate; Whisper on GPU is seconds).
+- Dev sandbox: `KRISVIDEOS_CONFIG_DIR=/mnt/nvme2tb/kmicinski/kv-dev` (own config + vlogs, real Immich, test clips in
+  `raw/`), headless Chromium for UI checks in `kv-dev/pw` (Playwright, `PLAYWRIGHT_BROWSERS_PATH=kv-dev/pw/browsers`).
+
 ## Development
 - `uv sync`; run with `.venv/bin/vlog ...`; GUI: `.venv/bin/vlog serve --port 8799`.
 - Test with synthetic clips (`ffmpeg -f lavfi -i testsrc2=size=1080x1920:rate=30 ...`) and

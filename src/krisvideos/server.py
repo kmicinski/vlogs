@@ -478,7 +478,16 @@ def create_app(cfg: Config) -> FastAPI:
             "yaml": p.path.read_text(),
             "can_undo": bool(h["undo"]), "can_redo": bool(h["redo"]),
             "target_lufs": p.audio.target_lufs, "match_levels": p.audio.match_levels,
+            "ai": ai_json(p),
         }
+
+    def ai_json(p: Project) -> dict:
+        """The AI's state for this vlog: what the auto-cut did lately, and how many clips it is still looking at."""
+        d = p.extra.get("ai") or {}
+        here = f"{p.folder.resolve()}|"
+        busy = sum(1 for k, v in ai.STATUS.items() if k.startswith(here) and v.get("state") in ("queued", "running"))
+        return {"log": list(d.get("log") or [])[-10:], "pending": len(d.get("pending") or []), "busy": busy,
+                "enabled": cfg.ai_enabled, "autocut": cfg.ai_autocut}
 
     # ------------------------------------------------------------------ static
     @app.get("/")
@@ -786,6 +795,7 @@ def create_app(cfg: Config) -> FastAPI:
             ids.append(seg.id)
             if at is not None:
                 at += 1
+        autocut_added(p, ids)
         commit(p)
         return project_json(p) | {"new_ids": ids, "new_id": ids[-1]}
 
@@ -1030,7 +1040,7 @@ def create_app(cfg: Config) -> FastAPI:
             for rel in media.sort_by_capture_time(p, rels):
                 media.prepare_async(p, rel)
                 if body.get("add", True) and not any(s.src == rel for s in p.timeline):
-                    p.add_clip(rel, at=chrono_at(p, rel))
+                    autocut_added(p, [p.add_clip(rel, at=chrono_at(p, rel)).id])
                 added.append(rel)
         commit(p)
         return {"added": added, "project": project_json(p)}
@@ -1060,7 +1070,7 @@ def create_app(cfg: Config) -> FastAPI:
             rel = f"clips/{dst.name}"
             media.prepare_async(p, rel)
             if add and not any(s.src == rel for s in p.timeline):
-                p.add_clip(rel, at=chrono_at(p, rel))
+                autocut_added(p, [p.add_clip(rel, at=chrono_at(p, rel)).id])
             added.append(rel)
         commit(p)
         return {"added": added, "project": project_json(p)}
@@ -1770,6 +1780,30 @@ def create_app(cfg: Config) -> FastAPI:
             sh = None
         return chrono.insert_index(p, chrono.utc_dt(sh["utc"]), cfg) if sh else None
 
+    def autocut_added(p: Project, ids: list[str]) -> None:
+        """The auto-cut for segments just added (now if their clip is analyzed, else when it is)."""
+        for r in ai.autocut_new(p, ids, cfg):
+            ai.log_event(p, r)
+
+    def on_analyzed(folder: Path, rel: str, a: dict) -> None:
+        """A clip's analysis is done: cut the segments of it that were waiting (one undo step)."""
+        if folder.resolve().parent != root.resolve() or not (folder / "project.yaml").exists():
+            return
+        pp = load(folder.name)
+        had = ai.pending(pp)
+        reports = ai.autocut_ready(pp, rel, a, cfg)
+        for r in reports:
+            ai.log_event(pp, r)
+        if reports:
+            commit(pp)
+        elif ai.pending(pp) != had:
+            pp.save()                         # only the waiting list changed: not an undo step
+
+    if not getattr(ai, "_server_hooked", False):
+        media.AFTER_PREPARE.append(lambda p, rel: ai.analyze_async(p.folder, rel, cfg))
+        ai.AFTER.append(on_analyzed)
+        ai._server_hooked = True
+
     # ------------------------------------------------------------------ the day's clips (the picker)
     def _dur(v) -> float:
         d = v.get("duration")
@@ -1900,13 +1934,15 @@ def create_app(cfg: Config) -> FastAPI:
             if gone:
                 pp.timeline = [s for s in pp.timeline if not (s.kind == "clip" and s.src in gone)]
             srcs = chrono.read_sources(pp.folder)
+            new_ids: list[str] = []
             for it in sorted(picked, key=lambda x: x.get("shot") or ""):
                 if it["rel"] in on_tl:
                     continue
                 job.added.append(it["rel"])
                 if add:
                     when = chrono.utc_dt(it["shot"]) if it.get("shot") else dt.datetime.max.replace(tzinfo=dt.timezone.utc)
-                    pp.add_clip(it["rel"], at=chrono.insert_index(pp, when, cfg, srcs))
+                    new_ids.append(pp.add_clip(it["rel"], at=chrono.insert_index(pp, when, cfg, srcs)).id)
+            autocut_added(pp, new_ids)
             commit(pp)
             job.removed = sorted(gone)
             job.message = "done"
@@ -1969,7 +2005,7 @@ def create_app(cfg: Config) -> FastAPI:
                 media.prepare_async(p, rel)            # loudness, and a proxy only if the browser needs one
                 pp = Project.load(p.folder)   # reload: UI may have changed things meanwhile
                 if add and not any(s.src == rel for s in pp.timeline):
-                    pp.add_clip(rel, at=chrono_at(pp, rel))
+                    autocut_added(pp, [pp.add_clip(rel, at=chrono_at(pp, rel)).id])
                     pp.save()  # background import: not an undo step
             job.message = "done"
 

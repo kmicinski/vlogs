@@ -27,6 +27,8 @@
     vlog frame PROJECT clip.mp4 --at 0:32 --layout full [--in 0:05 --out 0:20] [--speed 4] [--sound 0.3]   B-roll over the clip there (its sound carries on)
     vlog frame PROJECT clip.mp4 --at 0:32 [--pos br]   the same, in a small frame instead
     vlog image PROJECT pic.jpg --at 0:12 [--for 3] [--size full|large|half|small] [--pos tr]   picture over the video
+    vlog analyze PROJECT [--force]           local AI: people in frame, motion, speech (cached per clip)
+    vlog autocut PROJECT [sN...]             cut the stretches with nobody in frame and nothing said
     vlog show PROJECT                        print the timeline
     vlog preview PROJECT [--open]            fast half-res render -> out/preview.mp4
     vlog render PROJECT [--open]             full-quality render -> out/<title>.mp4
@@ -661,6 +663,43 @@ def cmd_undo(cfg, a, redo=False):
     print("ok" if ok else "nothing to " + ("redo" if redo else "undo"))
 
 
+def cmd_analyze(cfg, a):
+    """Run the local AI over every clip on the timeline (people, motion, words) and say what it found."""
+    from . import ai
+    p = _project(cfg, a.project)
+    av = ai.available(cfg)
+    if not av["ok"]:
+        raise SystemExit(f"AI unavailable: {av['why']}")
+    srcs = sorted({s.src for s in p.timeline if s.kind == "clip"})
+    for i, rel in enumerate(srcs):
+        t0 = __import__("time").time()
+        res = ai.analyze(p.folder, rel, cfg=cfg, force=a.force)
+        sm = ai.summary(res, cfg.ai_min_gap)
+        print(f"[{i + 1}/{len(srcs)}] {rel}  {fmt_time(sm['duration'])}  people {sm['people']:.0%}  speech {sm['speech']:.0%}"
+              f"  empty {fmt_time(sm['empty_total'])}  ({__import__('time').time() - t0:.1f}s)")
+
+
+def cmd_autocut(cfg, a):
+    """Cut the stretches with nobody in frame and nothing said out of the clips on the timeline."""
+    from . import ai
+    from .server import HISTORY
+    p = _project(cfg, a.project)
+    before = p.path.read_text()
+    ids = [s.id for s in p.timeline if s.kind == "clip" and (not a.ids or s.id in a.ids)]
+    cfg.ai_autocut = True
+    reports = ai.autocut_new(p, ids, cfg)
+    for r in reports:
+        ai.log_event(p, r)
+        print(f"{r['seg']} {r['src']}: cut {fmt_time(r['removed'])}" + (" (nobody in it: removed)" if r["gone"] else f" -> {', '.join(r['pieces'])}"))
+    waiting = [i for i in ai.pending(p) if i in ids]
+    if waiting:
+        print(f"{len(waiting)} clip(s) not analyzed yet (vlog analyze): they are cut when they are")
+    p.save()
+    if reports:
+        HISTORY.push(p, before)
+    print(f"cut {fmt_time(sum(r['removed'] for r in reports))} in all" if reports else "nothing to cut")
+
+
 def cmd_show(cfg, a):
     p = _project(cfg, a.project)
     layout = render.compute_layout(p)
@@ -843,6 +882,8 @@ def main(argv=None):
     s = sub.add_parser("undo"); s.add_argument("project", nargs="?"); s.set_defaults(fn=cmd_undo)
     s = sub.add_parser("redo"); s.add_argument("project", nargs="?"); s.set_defaults(fn=lambda c, a: cmd_undo(c, a, True))
     s = sub.add_parser("show"); s.add_argument("project", nargs="?"); s.set_defaults(fn=cmd_show)
+    s = sub.add_parser("analyze", help="local AI: who is in frame, what is said"); s.add_argument("project", nargs="?"); s.add_argument("--force", action="store_true"); s.set_defaults(fn=cmd_analyze)
+    s = sub.add_parser("autocut", help="cut the stretches with nobody in frame"); s.add_argument("project", nargs="?"); s.add_argument("ids", nargs="*"); s.set_defaults(fn=cmd_autocut)
     for name, mode in (("preview", "preview"), ("render", "final")):
         s = sub.add_parser(name); s.add_argument("project", nargs="?"); s.add_argument("--open", action="store_true"); s.add_argument("--dry-run", action="store_true"); s.add_argument("--workers", type=int, default=None, help="ffmpegs at once (default: one per core; 1 = single pass)")
         s.set_defaults(fn=lambda cfg, a, m=mode: cmd_render(cfg, a, m))

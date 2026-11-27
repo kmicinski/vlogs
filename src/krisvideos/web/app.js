@@ -144,7 +144,9 @@ function setProject(p) {
   if (selSting && !(P.stings || []).some(m => m.id === selSting)) selSting = null;
   if (selImg && !(P.images || []).some(m => m.id === selImg)) selImg = null;
   $('#projTitle').textContent = P.title || P.name;
-  $('#projMeta').textContent = P.layout ? `${fmt(P.layout.total)} · ${P.layout.width}×${P.layout.height}` : '';
+  const ai = P.ai || {};
+  $('#projMeta').textContent = (P.layout ? `${fmt(P.layout.total)} · ${P.layout.width}×${P.layout.height}` : '') + (ai.busy ? ` · AI looking at ${ai.busy} clip${ai.busy > 1 ? 's' : ''}…` : '');
+  aiNotices(ai);
   $('#undoBtn').disabled = !P.can_undo; $('#redoBtn').disabled = !P.can_redo;
   lastYaml = P.yaml;
   T = clamp(T, 0, total());
@@ -153,7 +155,18 @@ function setProject(p) {
   if (P.final && !P.final.stale) { $('#doneBar').classList.remove('hidden'); $('#doneBar .msg').textContent = `Exported ${P.final.path.split('/').pop()} · ${(P.final.size / 1e6).toFixed(1)} MB`; }
   else $('#doneBar').classList.add('hidden');
   const pending = P.timeline.filter(s => s.kind === 'clip' && !s.missing && (!s.proxy_url || !s.thumb_url || (s.pip && !s.pip.missing && !s.pip.proxy_url))).length;
-  clearTimeout(setProject._t); if (pending) setProject._t = setTimeout(refresh, 2000);
+  clearTimeout(setProject._t); if (pending || ai.busy || ai.pending) setProject._t = setTimeout(refresh, pending ? 2000 : 4000);
+}
+// The auto-cut runs in the background as clips are analyzed: say what it took out (once per event)
+const AI_SEEN = {};
+function aiNotices(ai) {
+  const log = ai.log || [], last = log.length ? log[log.length - 1].t : 0;
+  if (!(P.name in AI_SEEN)) { AI_SEEN[P.name] = last; return; }      // opening a vlog: old news
+  const fresh = log.filter(e => e.t > AI_SEEN[P.name]); AI_SEEN[P.name] = Math.max(AI_SEEN[P.name], last);
+  if (!fresh.length) return;
+  const secs = fresh.reduce((a, e) => a + (e.removed || 0), 0), gone = fresh.filter(e => e.gone).length;
+  const names = [...new Set(fresh.map(e => (e.src || '').replace(/^clips\//, '')))];
+  toast(`Auto-cut ${fmt(secs, 0)} with nobody in frame${gone ? ` (${gone} clip${gone > 1 ? 's' : ''} had nobody at all)` : ''} from ${names.length > 2 ? names.length + ' clips' : names.join(', ')} · ⌘Z undoes`);
 }
 async function refresh() { if (P) setProject(await api('GET', `/api/projects/${P.name}`)); }
 setInterval(async () => { if (!P || job || sheetOpen() || playing) return; try { const p = await api('GET', `/api/projects/${P.name}`); if (p.yaml !== lastYaml) setProject(p); } catch { } }, 3000);

@@ -116,6 +116,9 @@ def import_file(p: Project, src: Path, copy: bool = True) -> str:
     return f"clips/{dst.name}"
 
 
+AFTER_PREPARE: list = []      # callbacks(project, src_rel) once a clip is prepared (the server queues the AI look)
+
+
 def prepare_async(p: Project, src_rel: str) -> None:
     """Kick off thumbnail + (if needed) proxy + loudness in the background, at low CPU priority."""
     def work():
@@ -124,6 +127,11 @@ def prepare_async(p: Project, src_rel: str) -> None:
             prepare(p, src_rel)
         except Exception as e:  # pragma: no cover
             print(f"[media] prepare failed for {src_rel}: {e}")
+        for cb in list(AFTER_PREPARE):
+            try:
+                cb(p, src_rel)
+            except Exception as e:  # pragma: no cover
+                print(f"[media] after-prepare hook failed for {src_rel}: {e}")
     _pool.submit(work)
 
 

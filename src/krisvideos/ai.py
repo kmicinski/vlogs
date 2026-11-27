@@ -426,3 +426,100 @@ def activity(a: dict, window: float = 5.0) -> list[dict]:
         })
         t = t1
     return out
+
+
+# ------------------------------------------------------------------ the auto-cut
+def autocut_segment(p, seg, a: dict, min_gap: float = 3.0) -> dict | None:
+    """Cut the empty stretches out of one clip segment: it becomes the pieces in between (each keeps the
+    segment's settings; markers stay on the piece they fall in), or goes altogether when nobody is ever in
+    frame. Segments with an inset or timed overlays are left alone. Returns a report, or None if nothing
+    changed."""
+    import copy
+    if seg.kind != "clip" or seg.pip or seg.overlays:
+        return None
+    dur = float(a.get("duration") or 0)
+    s_in = seg.in_ or 0.0
+    s_out = min(seg.out, dur) if seg.out is not None else dur
+    if s_out - s_in <= 0:
+        return None
+    keeps = keep_ranges(a, s_in, s_out, min_gap)
+    if keeps == [(round(s_in, 3), round(s_out, 3))] or (len(keeps) == 1 and abs(keeps[0][0] - s_in) < 0.05
+                                                         and abs(keeps[0][1] - s_out) < 0.05):
+        return None
+    at = p.index_of(seg.id)
+    p.timeline.pop(at)
+    pieces = []
+    for n, (k0, k1) in enumerate(keeps):
+        s = copy.deepcopy(seg)
+        s.in_, s.out = k0, (None if seg.out is None and abs(k1 - dur) < 0.05 else k1)
+        s.markers = [m for m in seg.markers if k0 - 1e-3 <= m <= k1 + 1e-3]
+        if n:
+            s.transition, s.transition_duration = None, None
+        s.id = seg.id if n == 0 else p.next_id()
+        p.timeline.insert(at + n, s)
+        pieces.append(s.id)
+    kept = sum(k1 - k0 for k0, k1 in keeps)
+    return {"src": seg.src, "seg": seg.id, "pieces": pieces, "removed": round((s_out - s_in) - kept, 2),
+            "gone": not keeps}
+
+
+def pending(p) -> list[str]:
+    return list(((p.extra.get("ai") or {}).get("pending")) or [])
+
+
+def set_pending(p, ids) -> None:
+    d = dict(p.extra.get("ai") or {})
+    if ids:
+        d["pending"] = sorted(set(ids))
+    else:
+        d.pop("pending", None)
+    if d:
+        p.extra["ai"] = d
+    else:
+        p.extra.pop("ai", None)
+
+
+def log_event(p, ev: dict) -> None:
+    d = dict(p.extra.get("ai") or {})
+    d["log"] = (list(d.get("log") or []) + [{"t": round(time.time(), 1), **ev}])[-20:]
+    p.extra["ai"] = d
+
+
+def autocut_new(p, seg_ids: list[str], cfg: Config | None = None) -> list[dict]:
+    """The auto-cut for clips just added: those whose analysis is ready are cut now; the others wait in
+    `ai.pending` (project.yaml) until it is (`autocut_ready`)."""
+    cfg = cfg or Config.load()
+    if not cfg.ai_autocut:
+        return []
+    reports, wait = [], set(pending(p))
+    for sid in seg_ids:
+        try:
+            seg = p.timeline[p.index_of(sid)]
+        except KeyError:
+            continue
+        a = load(p.cache_dir, p.resolve(seg.src)) if seg.kind == "clip" else None
+        if a is None:
+            wait.add(sid)
+            continue
+        r = autocut_segment(p, seg, a, cfg.ai_min_gap)
+        if r:
+            reports.append(r)
+    set_pending(p, wait)
+    return reports
+
+
+def autocut_ready(p, src_rel: str, a: dict, cfg: Config | None = None) -> list[dict]:
+    """A clip's analysis just finished: cut its segments that were waiting for it."""
+    cfg = cfg or Config.load()
+    wait = set(pending(p))
+    reports = []
+    for s in list(p.timeline):
+        if s.id in wait and s.kind == "clip" and s.src == src_rel:
+            wait.discard(s.id)
+            if cfg.ai_autocut:
+                r = autocut_segment(p, s, a, cfg.ai_min_gap)
+                if r:
+                    reports.append(r)
+    wait &= {s.id for s in p.timeline}         # forget ids that no longer exist
+    set_pending(p, wait)
+    return reports
