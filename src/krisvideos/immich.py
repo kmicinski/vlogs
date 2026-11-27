@@ -99,7 +99,9 @@ class Immich:
         r.raise_for_status()
         return r.content, r.headers.get("content-type", "image/jpeg")
 
-    def download(self, asset_id: str, dst: Path, filename: str | None = None) -> Path:
+    def download(self, asset_id: str, dst: Path, filename: str | None = None, progress=None, cancel=None) -> Path:
+        """Stream the original into `dst` (via a .part file). `progress(bytes_so_far)` hears each chunk;
+        a set `cancel` event stops it (the .part is removed, RuntimeError("cancelled"))."""
         dst.mkdir(parents=True, exist_ok=True)
         with self.client.stream("GET", f"/assets/{asset_id}/original") as r:
             r.raise_for_status()
@@ -111,8 +113,17 @@ class Immich:
             name = name or f"{asset_id}.mov"
             path = dst / name
             tmp = path.with_name(path.name + ".part")
+            got = 0
             with open(tmp, "wb") as f:
                 for chunk in r.iter_bytes(1 << 20):
+                    if cancel is not None and cancel.is_set():
+                        break
                     f.write(chunk)
+                    got += len(chunk)
+                    if progress:
+                        progress(got)
+            if cancel is not None and cancel.is_set():
+                tmp.unlink(missing_ok=True)
+                raise RuntimeError("cancelled")
             tmp.rename(path)
         return path
