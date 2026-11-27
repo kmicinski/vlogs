@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -249,6 +250,12 @@ def _box(v) -> tuple | None:
         v = (v.get("x", 0.5), v.get("y", 0.5), v.get("w", 0.4))
     x, y, w = (float(t) for t in v)
     return (max(-0.5, min(1.5, x)), max(-0.5, min(1.5, y)), max(0.03, min(2.0, w)))
+
+
+# The GUI is served to a browser on another machine (Linux server) unless this is the Mac it runs on.
+# KRISVIDEOS_REMOTE=1/0 overrides (e.g. a Mac serving the GUI over the network).
+REMOTE = os.environ.get("KRISVIDEOS_REMOTE", "1" if sys.platform != "darwin" else "0") == "1"
+UPLOAD_KINDS = ("files", "folder", "music", "image", "images")
 
 
 def create_app(cfg: Config) -> FastAPI:
@@ -536,7 +543,9 @@ def create_app(cfg: Config) -> FastAPI:
     # ------------------------------------------------------------------ settings
     @app.get("/api/settings")
     def get_settings():
-        return cfg.public()
+        # remote: the GUI runs in a browser on another machine (the sonic server), so files are picked
+        # and saved by the browser (uploads / downloads) instead of the macOS dialogs and Finder.
+        return {**cfg.public(), "remote": REMOTE}
 
     @app.put("/api/settings")
     def put_settings(s: SettingsIn):
@@ -638,7 +647,8 @@ def create_app(cfg: Config) -> FastAPI:
     @app.delete("/api/projects/{name}")
     def delete_project(name: str):
         d = project_dir(name)
-        trash = Path.home() / ".Trash" / f"{name}-{int(time.time())}"
+        trash = (Path.home() / ".Trash" if sys.platform == "darwin" else root / ".trash") / f"{name}-{int(time.time())}"
+        trash.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(d), str(trash))
         return {"ok": True, "moved_to": str(trash)}
 
@@ -1832,17 +1842,48 @@ def create_app(cfg: Config) -> FastAPI:
     # ------------------------------------------------------------------ mac glue
     @app.post("/api/reveal")
     def reveal(body: dict):
+        if REMOTE:
+            raise HTTPException(400, "the server is not this computer: download the file instead")
         subprocess.Popen(["open", "-R", body["path"]])
         return {"ok": True}
 
     @app.post("/api/open")
     def open_path(body: dict):
+        if REMOTE:
+            raise HTTPException(400, "the server is not this computer: download the file instead")
         subprocess.Popen(["open", body["path"]])
         return {"ok": True}
+
+    @app.post("/api/uploads")
+    async def upload_for_pick(files: list[UploadFile] = File(...), kind: str = Form("files")):
+        """The browser's stand-in for /api/pick on a server: the chosen files are saved under
+        <vlogs>/.uploads/<kind>/ and their server paths returned, so every caller of a picked path works."""
+        if kind not in UPLOAD_KINDS:
+            raise HTTPException(400, f"unknown kind {kind!r}")
+        d = cfg.vlogs_path / ".uploads" / ("music" if kind == "music" else "images" if kind in ("image", "images") else "clips")
+        d.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        paths = []
+        for uf in files:
+            fname = Path(uf.filename or "upload").name.replace("/", "_") or "upload"
+            dst = d / f"{stamp}-{fname}"
+            n = 2
+            while dst.exists():
+                dst = d / f"{stamp}-{n}-{fname}"
+                n += 1
+            tmp = dst.with_name(dst.name + ".part")
+            with open(tmp, "wb") as out:
+                while chunk := await uf.read(1 << 20):
+                    out.write(chunk)
+            tmp.rename(dst)
+            paths.append(str(dst))
+        return {"paths": paths}
 
     @app.post("/api/pick")
     def pick_files(body: dict):
         """Native macOS file picker (returns paths)."""
+        if REMOTE:
+            raise HTTPException(400, "no file dialog on the server: the browser uploads files (POST /api/uploads)")
         kind = body.get("kind", "files")
         script = {
             "files": 'set fs to choose file with prompt "Choose video clips" of type {"public.movie"} with multiple selections allowed\n'
@@ -1861,10 +1902,11 @@ def create_app(cfg: Config) -> FastAPI:
     return app
 
 
-PID_DIR = Path.home() / "Library" / "Application Support" / "krisvideos"
+PID_DIR = (Path.home() / "Library" / "Application Support" / "krisvideos" if sys.platform == "darwin"
+           else Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "krisvideos")
 
 
-def serve(cfg: Config, port: int = 8765, open_browser: bool = False):
+def serve(cfg: Config, port: int = 8765, open_browser: bool = False, host: str | None = None):
     import os
     import uvicorn
     app = create_app(cfg)
@@ -1873,8 +1915,9 @@ def serve(cfg: Config, port: int = 8765, open_browser: bool = False):
         (PID_DIR / f"server-{port}.pid").write_text(f"{os.getpid()}\n")
     except OSError:
         pass
+    host = host or os.environ.get("KRISVIDEOS_HOST") or "127.0.0.1"
     url = f"http://127.0.0.1:{port}"
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     print(f"krisvideos GUI at {url}  (vlogs in {cfg.vlogs_path})")
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+    uvicorn.run(app, host=host, port=port, log_level="warning")

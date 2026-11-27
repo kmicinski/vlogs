@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from . import hw
 from . import media, titles
 from .config import Config, lens_for
 from .probe import MediaInfo, probe
@@ -75,7 +76,7 @@ class Plan:
     cmd: list[str]
     output: Path
     layout: Layout
-    hdr_mode: str = "vt"
+    hdr_mode: str = hw.DEFAULT_HDR_MODE
     warnings: list[str] = field(default_factory=list)
 
 
@@ -195,9 +196,8 @@ def locate(layout: Layout, t: float) -> tuple[Placed | None, float]:
 # --------------------------------------------------------------------------- graph
 
 def _hdr_chain(mode: str, fit_w: int, fit_h: int) -> str:
-    if mode == "vt":
-        return (f"hwupload,scale_vt=w={fit_w}:h={fit_h}:color_matrix=bt709:color_primaries=bt709:"
-                f"color_transfer=bt709,hwdownload,format=p010le,")
+    if mode in ("vt", "zs"):
+        return ",".join(hw.hdr_chain(mode, fit_w, fit_h)) + ","
     if mode == "sw":
         return (f"scale={fit_w}:{fit_h}:out_transfer=bt709:out_primaries=bt709:out_color_matrix=bt709:"
                 f"intent=perceptual,")
@@ -209,7 +209,7 @@ def _hwdec(info: MediaInfo, hdr_mode: str, want_v: bool = True) -> list[str]:
     software decode was the biggest CPU cost of a B-roll shard (23% faster measured). The software HDR
     fallback (hdr_mode "sw") decodes in software as well."""
     if want_v and hdr_mode == "vt" and info.hdr and (info.codec or "").lower() in ("hevc", "h265"):
-        return ["-hwaccel", "videotoolbox"]
+        return hw.hwdec_args()
     return []
 def lens_params(override, cam: str, lenses: list) -> tuple[float, float] | None:
     """The (k1, k2) barrel-distortion correction for a picture: the clip's own setting (a tuple), nothing
@@ -408,7 +408,7 @@ def window_layout(layout: Layout, t0: float, t1: float) -> Layout:
                   orientation=layout.orientation)
 
 
-def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None, *, window: tuple[float, float] | None = None,
+def build_plan(p: Project, mode: str = "final", hdr_mode: str = hw.DEFAULT_HDR_MODE, infos=None, *, window: tuple[float, float] | None = None,
                part: str = "both", output: Path | None = None, lenses: list | None = None) -> Plan:
     """mode: 'final' or 'preview' (half-res, fast encode). `window` = (t0, t1) renders just that stretch of
     the output timeline (a shard of a parallel export, see render_parallel); `part` = both | video | audio
@@ -866,7 +866,7 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
     p.ensure_dirs()
     if mode == "preview":
         out = p.out_dir / "preview.mp4"
-        venc = ["-c:v", "h264_videotoolbox", "-b:v", "3M", "-realtime", "1", "-profile:v", "main"]
+        venc = hw.h264("3M", "main", realtime=True)
         aenc = ["-c:a", "aac", "-b:a", "128k"]
     else:
         out = p.out_dir / p.output_filename()
@@ -874,16 +874,16 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
         base = {"high": 16_000_000, "medium": 9_000_000}.get(p.output.quality, 16_000_000)
         br = int(base * pixels / (1920 * 1080 * 30))
         if p.output.codec == "hevc":
-            venc = ["-c:v", "hevc_videotoolbox", "-b:v", str(int(br * 0.6)), "-tag:v", "hvc1", "-profile:v", "main"]
+            venc = hw.hevc(int(br * 0.6))
         else:
-            venc = ["-c:v", "h264_videotoolbox", "-b:v", str(br), "-profile:v", "high", "-tag:v", "avc1"]
+            venc = hw.h264(br, "high") + ["-tag:v", "avc1"]
         aenc = ["-c:a", "aac", "-b:a", "192k"]
 
     if output is not None:
         out = output
     cmd = ["ffmpeg", "-hide_banner", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]
-    if any_hdr and hdr_mode == "vt" and want_v:
-        cmd += ["-init_hw_device", "videotoolbox=vt", "-filter_hw_device", "vt"]
+    if any_hdr and want_v:
+        cmd += hw.hw_device_args(hdr_mode)
     cmd += inputs
     cmd += ["-filter_complex", ";\n".join(filters)]
     if want_v:
@@ -944,9 +944,10 @@ def _run_with_hdr_fallback(p: Project, plan: Plan, infos, progress, cancel, buil
     except RenderError as e:
         if "cancelled" in str(e):
             raise
-        if plan.hdr_mode == "vt" and any(i.hdr for i in infos.values()):
+        if plan.hdr_mode in ("vt", "zs") and any(i.hdr for i in infos.values()):
+            failed = plan.hdr_mode
             plan = build("sw")
-            plan.warnings.append("VideoToolbox HDR conversion failed; used software path")
+            plan.warnings.append(f"{'VideoToolbox' if failed == 'vt' else 'zscale'} HDR conversion failed; used software path")
             run_plan(plan, progress, cancel)
         else:
             raise
@@ -1154,7 +1155,7 @@ def render_parallel(p: Project, mode: str, infos: dict, hdr_mode: str, progress,
     return Plan(cmd=cmd, output=out, layout=full, hdr_mode=hdr_mode, warnings=warnings)
 
 
-def render(p: Project, mode: str = "final", progress=None, cancel=None, hdr_mode: str = "vt", status=None,
+def render(p: Project, mode: str = "final", progress=None, cancel=None, hdr_mode: str = hw.DEFAULT_HDR_MODE, status=None,
            workers: int | None = None) -> Plan:
     """Build + run. `status(text)` gets what is going on around the ffmpeg runs (polishing voices ahead of
     it, how many parts are rendering, joining). `workers` ffmpegs run at once (default: every core); 1

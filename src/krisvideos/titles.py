@@ -7,9 +7,30 @@ from pathlib import Path
 
 from PIL import Image, ImageOps, ImageDraw, ImageFilter, ImageFont
 
-FONT_DIRS = [Path("/System/Library/Fonts"), Path("/Library/Fonts"), Path.home() / "Library/Fonts",
-             Path("/System/Library/Fonts/Supplemental")]
-FALLBACK_FONT = "/System/Library/Fonts/Helvetica.ttc"
+from . import hw
+
+FONT_DIRS = [Path(d).expanduser() for d in (hw.FONT_DIRS_MAC if hw.IS_MAC else hw.FONT_DIRS_LINUX)]
+FALLBACK_FAMILY = "Lato"   # Linux: stands in for a family that is not installed (Avenir Next is a macOS font)
+FALLBACK_FONT = "/System/Library/Fonts/Helvetica.ttc" if hw.IS_MAC else "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+
+@lru_cache(maxsize=128)
+def _fc_match(family: str, weight: str) -> tuple[str, int] | None:
+    """fontconfig's file + face index for a family at a weight (Linux), or None when it has no such family."""
+    import subprocess
+    fcw = {"bold": "bold", "medium": "medium", "regular": "regular"}[weight]
+    try:
+        r = subprocess.run(["fc-match", "-f", "%{family}\n%{file}\n%{index}", f"{family}:weight={fcw}"],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = r.stdout.split("\n")
+    if r.returncode != 0 or len(lines) < 3:
+        return None
+    fams = [f.strip().lower().replace(" ", "") for f in lines[0].split(",")]
+    if family.lower().replace(" ", "") not in fams:
+        return None
+    return lines[1], int(lines[2] or 0)
 
 
 def _hex_to_rgba(s: str) -> tuple[int, int, int, int]:
@@ -58,6 +79,13 @@ def _face_index(path: str, preferred: tuple[str, ...]) -> int:
 
 
 def load_font(family: str, size: int, weight: str = "bold") -> ImageFont.FreeTypeFont:
+    if not hw.IS_MAC and not Path(family).expanduser().suffix:
+        hit = _fc_match(family, weight) or _fc_match(FALLBACK_FAMILY, weight)
+        if hit:
+            try:
+                return ImageFont.truetype(hit[0], size, index=hit[1])
+            except Exception:
+                pass
     path = _font_file(family)
     prefs = {
         "bold": ("demi bold", "demibold", "bold", "semibold", "heavy", "medium", "regular"),

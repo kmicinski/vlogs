@@ -758,12 +758,12 @@ def cmd_render(cfg, a, mode):
         print("warning:", w)
     print(f"wrote {plan.output}")
     if a.open:
-        subprocess.run(["open", str(plan.output)])
+        subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", str(plan.output)])
 
 
 def cmd_serve(cfg, a):
     from .server import serve
-    serve(cfg, port=a.port or cfg.port, open_browser=a.open)
+    serve(cfg, port=a.port or cfg.port, open_browser=a.open, host=a.host)
 
 
 def cmd_calibrate(cfg, a):
@@ -846,7 +846,7 @@ def main(argv=None):
     for name, mode in (("preview", "preview"), ("render", "final")):
         s = sub.add_parser(name); s.add_argument("project", nargs="?"); s.add_argument("--open", action="store_true"); s.add_argument("--dry-run", action="store_true"); s.add_argument("--workers", type=int, default=None, help="ffmpegs at once (default: one per core; 1 = single pass)")
         s.set_defaults(fn=lambda cfg, a, m=mode: cmd_render(cfg, a, m))
-    s = sub.add_parser("serve"); s.add_argument("--port", type=int); s.add_argument("--open", action="store_true"); s.set_defaults(fn=cmd_serve)
+    s = sub.add_parser("serve"); s.add_argument("--port", type=int); s.add_argument("--host", default=None, help="address to listen on (default 127.0.0.1; KRISVIDEOS_HOST)"); s.add_argument("--open", action="store_true"); s.set_defaults(fn=cmd_serve)
     s = sub.add_parser("config"); s.add_argument("pairs", nargs="*"); s.set_defaults(fn=cmd_config)
     s = sub.add_parser("calibrate", help="lens correction for a camera from photos of the checkerboard"); s.add_argument("cam", nargs="?", help="camera label (as the recorder shows it)"); s.add_argument("images", nargs="*")
     s.add_argument("--pattern", help="write the printable checkerboard PNG here"); s.add_argument("--paper", default="letter", choices=["letter", "a4"]); s.add_argument("--dry-run", action="store_true"); s.set_defaults(fn=cmd_calibrate)

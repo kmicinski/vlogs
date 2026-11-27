@@ -280,6 +280,19 @@ through `_delay(seconds)` = `adelay=…:all=1,asetpts=N/SR/TB`. Kind-clip layers
 (`atrim=duration`). Scratchpad tests: `test_vfr.py` (frame gaps / short footage, serial = parallel), `test_layers.py`
 (layer placement, raw and polished).
 
+## Running on sonic (Linux server)
+Since 2026-11-26 the app is hosted on the `sonic` server and Kris uses it from the Mac in a browser window.
+- `hw.py` picks the platform: VideoToolbox on a Mac; on Linux NVENC (RTX 3050) or libx264, HDR via
+  zscale+tonemap (`hdr_mode "zs"`, falls back to `"sw"`); `KRISVIDEOS_ENCODER` forces one. Fonts on Linux come
+  from fontconfig (`titles._fc_match`); a missing family (Avenir Next) falls back to Lato.
+- `server.REMOTE` (Linux, or `KRISVIDEOS_REMOTE=1`): no macOS dialogs/Finder. The GUI's `pickPaths(kind)` uses
+  the browser file chooser and `POST /api/uploads` (saved in `<vlogs>/.uploads/`), clip imports upload straight
+  to `/projects/{name}/upload`, "Show in Finder" becomes Download. Deleted vlogs go to `<vlogs>/.trash/`.
+- Service: `systemctl --user {status,restart} krisvideos` (`~/.config/systemd/user/krisvideos.service`), listens
+  on 172.17.0.1:8765 for Caddy (`/srv/caddy/Caddyfile`). Vlogs: `/mnt/nvme2tb/kmicinski/Vlogs`; config
+  `~/.config/krisvideos/config.yaml`. Needs ffmpeg ≥ 7 in `~/.local/opt/ffmpeg/bin` (Ubuntu's 4.4 is too old).
+- After a code change: `systemctl --user restart krisvideos`; the browser just reloads.
+
 ## Development
 - `uv sync`; run with `.venv/bin/vlog ...`; GUI: `.venv/bin/vlog serve --port 8799`.
 - Test with synthetic clips (`ffmpeg -f lavfi -i testsrc2=size=1080x1920:rate=30 ...`) and

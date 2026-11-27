@@ -28,6 +28,36 @@ async function api(method, url, body, raw = false) {
   if (!r.ok) { let msg = r.statusText; try { const j = await r.json(); msg = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch { } const e = new Error(msg); e.status = r.status; throw e; }
   return raw ? r : r.json();
 }
+// Files. On the Mac the server opens the macOS dialog (/api/pick). When the server is another machine
+// (sonic), the browser picks the files and uploads them (/api/uploads), which answers with server paths
+// just the same, so every caller of pickPaths gets {paths}. Clip imports upload straight into the project.
+let REMOTE = null;
+const isRemote = async () => REMOTE ?? (REMOTE = !!(await api('GET', '/api/settings')).remote);
+const VIDEO_RE = /\.(mov|mp4|m4v|mkv|webm|avi|mts|hevc)$/i;
+const PICK_ACCEPT = { files: 'video/*,.mov,.mp4,.m4v,.mkv,.webm', music: 'audio/*,.mp3,.m4a,.wav,.aif,.aiff,.flac,.ogg', image: 'image/*', images: 'image/*' };
+function chooseLocalFiles(kind) {
+  return new Promise(resolve => {
+    const inp = document.createElement('input'); inp.type = 'file'; inp.style.display = 'none';
+    if (PICK_ACCEPT[kind]) inp.accept = PICK_ACCEPT[kind];
+    if (kind === 'files' || kind === 'images' || kind === 'folder') inp.multiple = true;
+    if (kind === 'folder') inp.webkitdirectory = true;
+    document.body.appendChild(inp);
+    const done = files => { inp.remove(); resolve(kind === 'folder' ? files.filter(f => VIDEO_RE.test(f.name)) : files); };
+    inp.addEventListener('change', () => done([...inp.files]));
+    inp.addEventListener('cancel', () => done([]));
+    inp.click();
+  });
+}
+async function pickPaths(kind) {
+  if (!(await isRemote())) return api('POST', '/api/pick', { kind });
+  const files = await chooseLocalFiles(kind);
+  if (!files.length) return { paths: [] };
+  const fd = new FormData(); for (const f of files) fd.append('files', f, f.name); fd.append('kind', kind);
+  toast(`Uploading ${files.length} file(s)…`);
+  return api('POST', '/api/uploads', fd);
+}
+function downloadUrl(url, name) { const a = document.createElement('a'); a.href = url; a.download = name || ''; document.body.appendChild(a); a.click(); a.remove(); }
+
 function toast(msg, err = false) { const t = $('#toast'); t.textContent = msg; t.className = err ? 'err' : ''; t.classList.remove('hidden'); clearTimeout(t._t); t._t = setTimeout(() => t.classList.add('hidden'), err ? 6000 : 2200); }
 const lsGet = (k, d) => { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch { return d; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { } };
@@ -1139,7 +1169,7 @@ function addTitleSheet() {
     <div class="foot"><button class="pill" data-close>Cancel</button><button class="pill primary" id="s_ok">Add</button></div>`);
   $('#s_ok').onclick = () => guard(async () => { let at = $('#m_at').value; at = at === 'after' ? P.timeline.findIndex(s => s.id === sel) + 1 : at === '' ? null : +at; const p = await api('POST', `/api/projects/${P.name}/segments`, { kind: 'title', text: $('#m_t').value || 'Title', subtitle: $('#m_s').value, duration: +$('#m_d').value, at }); setProject(p); closeSheet(); const ns = at == null ? p.timeline[p.timeline.length - 1] : p.timeline[at]; if (ns) { select(ns.id); seek(ns.placed.start, true); } });
 }
-async function pickMusic() { await guard(async () => { const r = await api('POST', '/api/pick', { kind: 'music' }); if (r.paths[0]) await patchProject({ music: { file: r.paths[0] } }); }); }
+async function pickMusic() { await guard(async () => { const r = await pickPaths('music'); if (r.paths[0]) await patchProject({ music: { file: r.paths[0] } }); }); }
 
 // ================================================================== inspector
 function openInspector() { $('#app').classList.add('with-inspector'); $('#inspector').classList.remove('hidden'); setTimeout(() => { renderTimeline(); VP.fitCanvas(); }, 220); }
@@ -1200,7 +1230,7 @@ function renderInspector() {
     else { inp.onchange = commit; inp.onkeydown = e => { if (e.key === 'Enter') inp.blur(); }; }
   });
   if ($('#titleColorsReset')) $('#titleColorsReset').onclick = () => patchSeg(s.id, { bg: '', fg: '' });
-  if ($('#imgPick')) $('#imgPick').onclick = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'image' }); if (r.paths[0]) await patchSeg(s.id, { image: r.paths[0] }); });
+  if ($('#imgPick')) $('#imgPick').onclick = () => guard(async () => { const r = await pickPaths('image'); if (r.paths[0]) await patchSeg(s.id, { image: r.paths[0] }); });
   if ($('#imgClear')) $('#imgClear').onclick = () => patchSeg(s.id, { image: '' });
   if ($('#muteChk')) $('#muteChk').onchange = e => patchSeg(s.id, { mute: e.target.checked });
   if ($('#segUnlink')) $('#segUnlink').onclick = () => unlinkSeg(s.id);
@@ -1311,7 +1341,7 @@ function pipInspectorHtml(s) {
 }
 function bindPipInspector(s) {
   const lay = pipLayoutOf(s), anchor = pipAnchorOf(s);
-  if ($('#pipAdd')) $('#pipAdd').onclick = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'files' }); if (r.paths[0]) { await patchSeg(s.id, { pip: { clip: r.paths[0] }, pip_layout: 'full' }); toast('Video added over the clip — pick “Small inset” to put it in a frame instead'); } });
+  if ($('#pipAdd')) $('#pipAdd').onclick = () => guard(async () => { const r = await pickPaths('files'); if (r.paths[0]) { await patchSeg(s.id, { pip: { clip: r.paths[0] }, pip_layout: 'full' }); toast('Video added over the clip — pick “Small inset” to put it in a frame instead'); } });
   if ($('#pipLib')) $('#pipLib').onclick = () => { seek(s.placed.start, true); lsSet('kv.trWhere', 'over'); openLibrary('clips'); };
   if ($('#pipVol')) $('#pipVol').onchange = e => patchSeg(s.id, { pip: { volume: +e.target.value } });
   bindSpeed('pipSpeed', v => patchSeg(s.id, { pip: { speed: v } }));
@@ -1543,7 +1573,7 @@ async function musicSheet() {
   };
   const choose = sg => { stopAudio(); MS.song = sg; MS.start = 0; $('#ms_cont').checked = (P.stings || []).some(m => m.file === sg.file && m.at != null); paint(); };
   const pickFile = path => guard(async () => {
-    const r = path ? { paths: [path] } : await api('POST', '/api/pick', { kind: 'music' }); if (!r.paths[0]) return;
+    const r = path ? { paths: [path] } : await pickPaths('music'); if (!r.paths[0]) return;
     const sg = await api('POST', `/api/projects/${P.name}/songs`, { path: r.paths[0] });
     if (!MS.songs.some(x => x.file === sg.file)) { MS.songs.push(sg); const o = document.createElement('option'); o.value = sg.file; o.textContent = sg.name; $('#ms_song').insertBefore(o, $('#ms_song option[value=__pick]')); }
     $('#ms_song').value = sg.file; choose(sg);
@@ -1592,8 +1622,8 @@ function renderLib(tab) {
   const b = $('#libBody');
   if (tab === 'files') {
     b.innerHTML = `<div class="actions"><button class="pill" id="pickFiles">Choose files…</button><button class="pill" id="pickFolder">Choose a folder…</button></div><div class="drop" id="dropZone">…or drop videos anywhere in the window</div><p class="muted">Clips are copied into the project and ordered by the time they were shot.</p>`;
-    $('#pickFiles').onclick = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'files' }); if (r.paths.length) importPaths(r.paths); });
-    $('#pickFolder').onclick = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'folder' }); if (r.paths.length) importPaths(r.paths); });
+    $('#pickFiles').onclick = () => guard(async () => { if (await isRemote()) { const fs = await chooseLocalFiles('files'); if (fs.length) uploadVideos(fs); return; } const r = await pickPaths('files'); if (r.paths.length) importPaths(r.paths); });
+    $('#pickFolder').onclick = () => guard(async () => { if (await isRemote()) { const fs = await chooseLocalFiles('folder'); if (fs.length) uploadVideos(fs); else toast('No videos in that folder'); return; } const r = await pickPaths('folder'); if (r.paths.length) importPaths(r.paths); });
   } else if (tab === 'clips') {
     b.innerHTML = P.clips.length ? `<div class="cards">${P.clips.map(c => `<div class="card ${c.in_timeline ? 'inproj' : ''}" data-src="${esc(c.src)}" title="Click to pick the part you want">${c.thumb_url ? `<img src="${c.thumb_url}">` : '<div class="noimg">…</div>'}<div class="ci">${esc(c.name)}${c.media ? ` · ${fmt(c.media.duration)}` : ''}</div>${c.in_timeline ? '<span class="badge">in timeline</span>' : ''}<button class="quick" title="Add the whole clip to the end">+ whole</button></div>`).join('')}</div><p class="muted">Click a clip to pick the part you want. <b>+ whole</b> adds all of it.</p>` : '<div class="hint">No clips in this project yet.</div>';
     $$('.card', b).forEach(c => c.onclick = e => {
@@ -1642,12 +1672,14 @@ window.addEventListener('drop', e => {
   const all = [...e.dataTransfer.files];
   const pics = all.filter(f => /^image\//.test(f.type) || /\.(jpe?g|png|webp|heic|heif|gif)$/i.test(f.name)), vids = all.filter(f => !pics.includes(f));
   if (pics.length) uploadImages(pics, e.target.closest && e.target.closest('#tl') ? xToT(contentX(e)) : T);
-  if (!vids.length) return;
+  if (vids.length) uploadVideos(vids);
+});
+function uploadVideos(vids) {
   const fd = new FormData(); for (const f of vids) fd.append('files', f);
   toast(`Uploading ${vids.length} file(s)…`);
   const trim = trimOnImport();
-  guard(async () => { const r = await api('POST', `/api/projects/${P.name}/upload?add=${!trim}`, fd); setProject(r.project); closeSheet(); if (trim && r.added.length) openTrimmer(r.added); else toast(`Imported ${r.added.length} clip(s)`); });
-});
+  return guard(async () => { const r = await api('POST', `/api/projects/${P.name}/upload?add=${!trim}`, fd); setProject(r.project); closeSheet(); if (trim && r.added.length) openTrimmer(r.added); else toast(`Imported ${r.added.length} clip(s)`); });
+}
 
 // ================================================================== pictures over the video (the images track)
 // Each picture shows for a while, full screen or in a box. They sit on the pink lane above the clips
@@ -1742,7 +1774,7 @@ async function uploadImages(list, at = T) {
     toast(`${p.new_ids.length > 1 ? `${p.new_ids.length} pictures` : 'Picture'} added at ${fmt(at)} · drag it on the timeline or on the video`);
   });
 }
-const pickImages = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'images' }); if (r.paths.length) await addImages(r.paths, T); });
+const pickImages = () => guard(async () => { const r = await pickPaths('images'); if (r.paths.length) await addImages(r.paths, T); });
 document.addEventListener('paste', e => {
   if (!P || sheetOpen()) return;
   const tag = document.activeElement && document.activeElement.tagName; if (tag === 'INPUT' || tag === 'TEXTAREA') return;
@@ -1894,7 +1926,7 @@ function renderImageInspector(el, L, close) {
     field('Fade in / out (seconds)', `<input type="number" id="imFade" step="0.05" min="0" max="2" value="${L.fade}" style="width:70px">`) +
     `<div class="sep"></div><div class="actions"><button class="link" id="imFront" title="Draw it above the other pictures">Bring to front</button><button class="link" id="imDup">Duplicate</button><span class="spacer"></span><button class="link danger" id="imDel">Delete</button></div>`;
   $('#inspClose').onclick = () => { selImg = null; renderTimeline(); renderInspector(); VP.sync(T, true); };
-  $('#imChange').onclick = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'image' }); if (r.paths[0]) await patchImage(L.id, { file: r.paths[0] }); });
+  $('#imChange').onclick = () => guard(async () => { const r = await pickPaths('image'); if (r.paths[0]) await patchImage(L.id, { file: r.paths[0] }); });
   $('#imAt').onchange = e => patchImage(L.id, { at: e.target.value }); $('#imAt').onkeydown = e => { if (e.key === 'Enter') e.target.blur(); };
   $('#imAtPh').onclick = () => patchImage(L.id, { at: T });
   $('#imFor').onchange = e => patchImage(L.id, { for: Math.max(0.3, +e.target.value || 3) });
@@ -2220,8 +2252,9 @@ $('#exportBtn').onclick = e => {
   const cur = P.output;
   popover(e.currentTarget, PRESETS.map(pr => ({ label: pr.label, k: pr.desc, sel: pr.output.resolution === cur.resolution && pr.output.codec === cur.codec && pr.output.quality === cur.quality, fn: () => guard(async () => { await patchProject({ output: pr.output }); startRender('render'); }) })));
 };
-$('#revealBtn').onclick = () => P.final && api('POST', '/api/reveal', { path: P.final.path });
-$('#openBtn').onclick = () => P.final && api('POST', '/api/open', { path: P.final.path });
+$('#revealBtn').onclick = async () => { if (!P.final) return; if (await isRemote()) downloadUrl(P.final.url, P.final.path.split('/').pop()); else api('POST', '/api/reveal', { path: P.final.path }); };
+$('#openBtn').onclick = async () => { if (!P.final) return; if (await isRemote()) window.open(P.final.url, '_blank'); else api('POST', '/api/open', { path: P.final.path }); };
+isRemote().then(r => { if (r) $('#revealBtn').textContent = 'Download'; }).catch(() => { });
 $('#doneClose').onclick = () => $('#doneBar').classList.add('hidden');
 
 // ================================================================== script / settings / projects / help
@@ -2266,10 +2299,10 @@ async function openSettings(tab) {
     </div>
     <div class="foot"><button class="pill" data-close>Cancel</button><button class="pill primary" id="s_ok">Save</button></div>`);
   $$('.tabs .tab').forEach(b => b.onclick = () => { $$('.tabs .tab').forEach(x => x.classList.toggle('active', x === b)); $('#setVlog').classList.toggle('hidden', b.dataset.t !== 'vlog'); $('#setApp').classList.toggle('hidden', b.dataset.t !== 'app'); });
-  $('#s_mastPick').onclick = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'image' }); if (r.paths[0]) $('#s_mast').value = r.paths[0]; });
-  $('#s_stingPick').onclick = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'music' }); if (r.paths[0]) $('#s_sting').value = r.paths[0]; });
+  $('#s_mastPick').onclick = () => guard(async () => { const r = await pickPaths('image'); if (r.paths[0]) $('#s_mast').value = r.paths[0]; });
+  $('#s_stingPick').onclick = () => guard(async () => { const r = await pickPaths('music'); if (r.paths[0]) $('#s_sting').value = r.paths[0]; });
   if ($('#v_calib')) $('#v_calib').onclick = () => openCalibration('');
-  if (P) { $('#v_rename').onclick = () => { closeSheet(); renameSheet(); }; $('#openFolder').onclick = () => api('POST', '/api/open', { path: P.folder }); $('#delProj').onclick = () => { if (!confirm(`Move “${P.name}” to the Trash?`)) return; guard(async () => { await api('DELETE', `/api/projects/${P.name}`); closeSheet(); localStorage.removeItem('kv.project'); P = null; await loadProjects(); }); }; }
+  if (P) { $('#v_rename').onclick = () => { closeSheet(); renameSheet(); }; $('#openFolder').onclick = async () => { if (await isRemote()) toast(`On the server: ${P.folder}`); else api('POST', '/api/open', { path: P.folder }); }; $('#delProj').onclick = () => { if (!confirm(`Move “${P.name}” to the Trash?`)) return; guard(async () => { await api('DELETE', `/api/projects/${P.name}`); closeSheet(); localStorage.removeItem('kv.project'); P = null; await loadProjects(); }); }; }
   $('#s_ok').onclick = () => guard(async () => {
     await api('PUT', '/api/settings', { immich_url: $('#s_url').value, immich_api_key: $('#s_key').value, vlogs_dir: $('#s_dir').value, default_title_subtitle: $('#s_sub').value, default_title_kicker: $('#s_kick').value, masthead_image: $('#s_mast').value, intro_black_hold: +$('#s_hold').value || 0, intro_masthead_seconds: +$('#s_ms').value || 2.5, intro_title_seconds: +$('#s_ts').value || 2, intro_sting: $('#s_sting').value, intro_sting_start: parseTime($('#s_stingStart').value), intro_sting_volume: +$('#s_stingVol').value || 0, default_music: $('#s_music').value, default_orientation: $('#s_or').value, default_transition: $('#s_tr').value });
     if (P && $('#v_title').value.trim() && $('#v_title').value.trim() !== P.title) setProject((await api('POST', `/api/projects/${P.name}/rename`, { title: $('#v_title').value.trim() })).project);
