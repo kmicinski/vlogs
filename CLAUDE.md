@@ -357,6 +357,46 @@ Since 2026-11-26 the app is hosted on the `sonic` server and Kris uses it from t
 - Dev sandbox: `KRISVIDEOS_CONFIG_DIR=/mnt/nvme2tb/kmicinski/kv-dev` (own config + vlogs, real Immich, test clips in
   `raw/`), headless Chromium for UI checks in `kv-dev/pw` (Playwright, `PLAYWRIGHT_BROWSERS_PATH=kv-dev/pw/browsers`).
 
+## First pass (planner.py, added 2026-11-27)
+"Take all my footage and make a vlog I only have to narrate": `vlog firstpass PROJ [--minutes 10] [--prompt "…"]
+[--engine local|claude] [--dry-run] [--all] [--last]`. Clips = the timeline's clips + the ones the last plan
+used (`project_sources`; every video in `clips/` when the timeline has none, or `--all`), whole files; missing analyses
+run first. It prints the plan (output time, clip, in→out, speed, on-screen length, shot time, note), then replaces
+everything after the intro cards with it (one undo step). Voiceovers/pictures/music stay; new segment ids never reuse
+old ones. `--last` re-applies `cache/plan.json` without planning.
+- `make_plan(folder, srcs, target_secs, prompt, engine, cfg, progress, cancel, model)` → `Plan` (`pieces: [Piece]`:
+  kind clip|title, src, in_/out/speed, `note` = the narrator's teleprompter beat, `mute`, `role` talk|work|broll|day,
+  `cand`, `when`); `apply_plan(p, plan, keep_intro)`; `load_plan(folder)`; `plan_text(plan)`.
+- Local engine (deterministic, ~0.1 s for a day): per clip, *talk* = Whisper words grouped into sentences (cut at
+  word edges ± `TALK_PAD`, a dangling fragment after the last full stop / before the first one dropped, ≥ 4 words),
+  kept at 1×; worth most when it stands out from silent work (`chatter` = speech share of ±60 s around it), least when
+  it is part of > 90 s of unbroken talk (`long_talk`: on Nov 24 that was a true-crime podcast playing in the shop);
+  *work* = the rest minus `ai.empty_spans` and dark runs, split only at a real change of view (`ai.scenes` neighbours
+  with `ai.similar` < 0.2 and ≥ 20 s each side; him walking past the lens drops similarity to ~0.25; else luma
+  jumps); *broll* = a short clip with nobody in it (≤ 4 s, gone when squeezed hard). Work is grouped into *activities*
+  (≤ 10 min apart, same day, same steadiness, same place = signatures `ai.similar` ≥ 0.25, else similar light); the
+  activity's total length sets its speed (`SPEED_CURVE`: 20 s → 2×, 5 min → 16×, 1 h → 60×; `snap_speed` to 2, 3,
+  4, 6, 8, 12, 16, 24, 32, 48, 64, 100…), its first/last piece `REVEAL` 1.5× slower; a lone piece > 5 min gets its own
+  start/middle/finish. `fit` bisects one compression factor (0.3–6×, short activities resist via `k`) to hit the
+  target (+3 %), thins talk beyond 40 % of the target (lowest value first), drops the lowest-value pieces only if
+  even 6× is too long, always keeps the best talk. Clips faster than 2.5× are muted. Synthetic checks: scratchpad
+  `test_planner.py` (curve, fit, determinism, 100 clips in 0.3 s, never all talk dropped, day cards, sentences).
+- Claude engine ("Smart"): **never spends money**. It runs only with `engine="claude"` (`auto` = local, the CLI
+  default is local) and only after `claude_subscription_ok()` → (ok, why) — `claude auth status` JSON must say
+  loggedIn, authMethod "claude.ai", apiProvider "firstParty", a subscriptionType — checked right before each run with
+  the same `_clean_env()` the run gets (every ANTHROPIC_*/CLAUDE_* (but CLAUDE_CONFIG_DIR)/AWS_*/GOOGLE_*/Vertex/
+  Bedrock/Azure variable removed, so no API key, gateway or cloud billing can be picked up). Otherwise: the local
+  plan + "Smart needs this server's Claude subscription login (…); used Quick instead". `cache/plan/claude/` gets `footage.md` (per clip: time, candidates with ids, activity table),
+  `sheets/sheetNN.jpg` (labelled keyframes "IMG_7829 1:23 c12", ≈ 4 + 3·√minutes per clip, ≤ 1100 tiles, frames
+  cached in `cache/plan/frames/`), `prompt.md`, `answer.json`. `run_claude` = `claude -p --safe-mode --tools Read
+  --permission-mode dontAsk --permission-prompts none --strict-mcp-config --json-schema …` with CLAUDE*/ANTHROPIC*
+  env (above), 15-min timeout, stream-json progress. `_repair`
+  validates (clip exists, times clamped, overlaps trimmed, shooting order) and re-fits with `fit` when its total is
+  outside 0.9–1.1× the target. Any failure → the local plan with a warning. A day (47 clips, 3 h) took 2:40.
+- When Kris says "make it 8 minutes" → `vlog firstpass PROJ --minutes 8` (re-plans from the same clips; the local
+  engine is instant); "more of the cabinet, less driving" / "skip the errands" → `--prompt "…" --engine claude`;
+  "put the last plan back" → `--last`; "undo the first pass" → `vlog undo PROJ`.
+
 ## Narration mode (the voiceover booth, added 2026-11-27)
 - `web/narrate.js` `openNarrate()` (key N, header "● Narrate", Add menu "Narrate the whole vlog…"): a dark full-window
   booth (`#narr`, CSS block "narration mode" at the end of style.css). The live player's `#playerBox` is moved into
