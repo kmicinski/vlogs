@@ -543,7 +543,16 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = hw.DEFAULT_HDR_M
             else:
                 vchain.append(f"scale={fw}:{fh}:flags=bicubic")
             if (fw, fh) != (W, H):
-                vchain.append(f"pad={W}:{H}:{bx + (bw - fw) // 2}:{by + (bh - fh) // 2}:color=black")
+                ox, oy = bx + (bw - fw) // 2, by + (bh - fh) // 2
+                if p.style.backdrop == "blur" and s.box is None and (fw < W * 0.92 or fh < H * 0.92):
+                    # an upright phone clip in a landscape vlog (or the other way round): the bars get the same
+                    # picture, filled, blurred and dimmed, instead of black. Blurred at 1/8 size: nearly free.
+                    sw, sh = max(2, W // 8 // 2 * 2), max(2, H // 8 // 2 * 2)
+                    vchain.append(f"split=2[fg{i}][bk{i}];[bk{i}]scale={sw}:{sh}:force_original_aspect_ratio=increase,"
+                                  f"crop={sw}:{sh},boxblur=6:2,eq=brightness=-0.10:saturation=0.85,"
+                                  f"scale={W}:{H}:flags=bilinear,setsar=1[bb{i}];[bb{i}][fg{i}]overlay={ox}:{oy}")
+                else:
+                    vchain.append(f"pad={W}:{H}:{ox}:{oy}:color=black")
             vchain.append(f"setsar=1,format=yuv420p,trim=duration={dur + 0.25:.3f},setpts=PTS-STARTPTS,{exact}")
             if want_v:
                 filters.append(f"[{k}:v]{','.join(vchain)}[vb{i}]")

@@ -499,6 +499,7 @@ class Style:
     title_fade: float = 0.4         # title cards fade their text in/out
     credit_position: str = "tl"     # where music credits appear: tl | tr | bl | br
     credit_seconds: float = 6.0     # how long a music credit stays up
+    backdrop: str = "blur"          # behind a picture that doesn't fill the frame (a phone held upright): blur | black
 
 
 @dataclass
