@@ -39,12 +39,16 @@ class Immich:
         start = dt.datetime.combine(day, dt.time.min)
         end = start + dt.timedelta(days=days)
         if tz_offset_hours is None:
-            tz_offset_hours = -(dt.datetime.now() - dt.datetime.utcnow()).total_seconds() / 3600 * -1
-        tz = dt.timezone(dt.timedelta(hours=tz_offset_hours))
+            # this machine's local midnight on each end, with that day's own offset (DST). The old way, now() -
+            # utcnow(), read the clock twice: the offset came out as -05:00:00.000019, which Immich rejects.
+            after, before = start.astimezone(), end.astimezone()
+        else:
+            tz = dt.timezone(dt.timedelta(minutes=round(tz_offset_hours * 60)))
+            after, before = start.replace(tzinfo=tz), end.replace(tzinfo=tz)
         body = {
             "type": "VIDEO",
-            "takenAfter": start.replace(tzinfo=tz).isoformat(),
-            "takenBefore": end.replace(tzinfo=tz).isoformat(),
+            "takenAfter": after.isoformat(),
+            "takenBefore": before.isoformat(),
             "order": "asc",
             "size": 250,
             "page": 1,
@@ -84,6 +88,9 @@ class Immich:
             "size": exif.get("fileSizeInByte"),
             "favorite": a.get("isFavorite", False),
             "city": exif.get("city"),
+            "created_utc": a.get("fileCreatedAt"),          # the true instant (localDateTime is wall time labelled Z)
+            "device": " ".join(x for x in (exif.get("make"), exif.get("model")) if x),
+            "checksum": a.get("checksum"),
         }
 
     # ------------------------------------------------------------ binary
@@ -92,7 +99,9 @@ class Immich:
         r.raise_for_status()
         return r.content, r.headers.get("content-type", "image/jpeg")
 
-    def download(self, asset_id: str, dst: Path, filename: str | None = None) -> Path:
+    def download(self, asset_id: str, dst: Path, filename: str | None = None, progress=None, cancel=None) -> Path:
+        """Stream the original into `dst` (via a .part file). `progress(bytes_so_far)` hears each chunk;
+        a set `cancel` event stops it (the .part is removed, RuntimeError("cancelled"))."""
         dst.mkdir(parents=True, exist_ok=True)
         with self.client.stream("GET", f"/assets/{asset_id}/original") as r:
             r.raise_for_status()
@@ -104,8 +113,17 @@ class Immich:
             name = name or f"{asset_id}.mov"
             path = dst / name
             tmp = path.with_name(path.name + ".part")
+            got = 0
             with open(tmp, "wb") as f:
                 for chunk in r.iter_bytes(1 << 20):
+                    if cancel is not None and cancel.is_set():
+                        break
                     f.write(chunk)
+                    got += len(chunk)
+                    if progress:
+                        progress(got)
+            if cancel is not None and cancel.is_set():
+                tmp.unlink(missing_ok=True)
+                raise RuntimeError("cancelled")
             tmp.rename(path)
         return path

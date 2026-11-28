@@ -17,6 +17,9 @@ let P = null, sel = null, selVo = null, selSting = null, selImg = null, selMusic
 const SELS = new Set();   // every selected id: clips (sN) and sounds on A2 / narration (vN); `sel` / `selVo` are the primary ones
 let T = 0, playing = false, job = null, pollTimer = null, lastYaml = '';
 const clock = { t0: 0, wall: 0 };
+// narration mode (narrate.js) steers the live player: noVoice = narration layers stay silent while a take records
+// over them, duck = clip sound ducked as if narration played, forceLive = never switch to the rendered preview
+const LIVE = { noVoice: false, duck: false, forceLive: false };
 
 // ================================================================== helpers
 async function api(method, url, body, raw = false) {
@@ -28,6 +31,36 @@ async function api(method, url, body, raw = false) {
   if (!r.ok) { let msg = r.statusText; try { const j = await r.json(); msg = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch { } const e = new Error(msg); e.status = r.status; throw e; }
   return raw ? r : r.json();
 }
+// Files. On the Mac the server opens the macOS dialog (/api/pick). When the server is another machine
+// (sonic), the browser picks the files and uploads them (/api/uploads), which answers with server paths
+// just the same, so every caller of pickPaths gets {paths}. Clip imports upload straight into the project.
+let REMOTE = null;
+const isRemote = async () => REMOTE ?? (REMOTE = !!(await api('GET', '/api/settings')).remote);
+const VIDEO_RE = /\.(mov|mp4|m4v|mkv|webm|avi|mts|hevc)$/i;
+const PICK_ACCEPT = { files: 'video/*,.mov,.mp4,.m4v,.mkv,.webm', music: 'audio/*,.mp3,.m4a,.wav,.aif,.aiff,.flac,.ogg', image: 'image/*', images: 'image/*' };
+function chooseLocalFiles(kind) {
+  return new Promise(resolve => {
+    const inp = document.createElement('input'); inp.type = 'file'; inp.style.display = 'none';
+    if (PICK_ACCEPT[kind]) inp.accept = PICK_ACCEPT[kind];
+    if (kind === 'files' || kind === 'images' || kind === 'folder') inp.multiple = true;
+    if (kind === 'folder') inp.webkitdirectory = true;
+    document.body.appendChild(inp);
+    const done = files => { inp.remove(); resolve(kind === 'folder' ? files.filter(f => VIDEO_RE.test(f.name)) : files); };
+    inp.addEventListener('change', () => done([...inp.files]));
+    inp.addEventListener('cancel', () => done([]));
+    inp.click();
+  });
+}
+async function pickPaths(kind) {
+  if (!(await isRemote())) return api('POST', '/api/pick', { kind });
+  const files = await chooseLocalFiles(kind);
+  if (!files.length) return { paths: [] };
+  const fd = new FormData(); for (const f of files) fd.append('files', f, f.name); fd.append('kind', kind);
+  toast(`Uploading ${files.length} file(s)…`);
+  return api('POST', '/api/uploads', fd);
+}
+function downloadUrl(url, name) { const a = document.createElement('a'); a.href = url; a.download = name || ''; document.body.appendChild(a); a.click(); a.remove(); }
+
 function toast(msg, err = false) { const t = $('#toast'); t.textContent = msg; t.className = err ? 'err' : ''; t.classList.remove('hidden'); clearTimeout(t._t); t._t = setTimeout(() => t.classList.add('hidden'), err ? 6000 : 2200); }
 const lsGet = (k, d) => { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch { return d; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { } };
@@ -104,8 +137,10 @@ async function openProject(name) {
     const run = (await api('GET', '/api/jobs')).find(j => j.status === 'running' && j.project === name && (j.kind === 'render' || j.kind === 'preview'));
     if (run) watchJob(run, jobDone(run.kind, 0));
   } catch { }
+  if (typeof fpReattach === 'function') fpReattach(name);     // a first pass still running (picker.js)
 }
-const jobDone = (kind, t) => async () => { await refresh(); if (kind === 'preview') { seek(t, true); toast('Preview ready — the player now shows the real mix'); } else toast('Export complete'); };
+const jobDone = (kind, t) => async () => { if (typeof nrJobDone === 'function' && nrJobDone(kind)) return;   // the narration booth is open: it takes the news without moving the playhead
+  await refresh(); if (kind === 'preview') { seek(t, true); toast('Preview ready — the player now shows the real mix'); } else toast('Export complete'); };
 function setProject(p) {
   P = p;
   for (const id of [...SELS]) if (!P.timeline.some(s => s.id === id) && !(P.voiceovers || []).some(v => v.id === id)) SELS.delete(id);
@@ -114,7 +149,9 @@ function setProject(p) {
   if (selSting && !(P.stings || []).some(m => m.id === selSting)) selSting = null;
   if (selImg && !(P.images || []).some(m => m.id === selImg)) selImg = null;
   $('#projTitle').textContent = P.title || P.name;
-  $('#projMeta').textContent = P.layout ? `${fmt(P.layout.total)} · ${P.layout.width}×${P.layout.height}` : '';
+  const ai = P.ai || {};
+  $('#projMeta').textContent = (P.layout ? `${fmt(P.layout.total)} · ${P.layout.width}×${P.layout.height}` : '') + (ai.busy ? ` · AI looking at ${ai.busy} clip${ai.busy > 1 ? 's' : ''}…` : '');
+  aiNotices(ai);
   $('#undoBtn').disabled = !P.can_undo; $('#redoBtn').disabled = !P.can_redo;
   lastYaml = P.yaml;
   T = clamp(T, 0, total());
@@ -123,7 +160,18 @@ function setProject(p) {
   if (P.final && !P.final.stale) { $('#doneBar').classList.remove('hidden'); $('#doneBar .msg').textContent = `Exported ${P.final.path.split('/').pop()} · ${(P.final.size / 1e6).toFixed(1)} MB`; }
   else $('#doneBar').classList.add('hidden');
   const pending = P.timeline.filter(s => s.kind === 'clip' && !s.missing && (!s.proxy_url || !s.thumb_url || (s.pip && !s.pip.missing && !s.pip.proxy_url))).length;
-  clearTimeout(setProject._t); if (pending) setProject._t = setTimeout(refresh, 2000);
+  clearTimeout(setProject._t); if (pending || ai.busy || ai.pending) setProject._t = setTimeout(refresh, pending ? 2000 : 4000);
+}
+// The auto-cut runs in the background as clips are analyzed: say what it took out (once per event)
+const AI_SEEN = {};
+function aiNotices(ai) {
+  const log = ai.log || [], last = log.length ? log[log.length - 1].t : 0;
+  if (!(P.name in AI_SEEN)) { AI_SEEN[P.name] = last; return; }      // opening a vlog: old news
+  const fresh = log.filter(e => e.t > AI_SEEN[P.name]); AI_SEEN[P.name] = Math.max(AI_SEEN[P.name], last);
+  if (!fresh.length) return;
+  const secs = fresh.reduce((a, e) => a + (e.removed || 0), 0), gone = fresh.filter(e => e.gone).length;
+  const names = [...new Set(fresh.map(e => (e.src || '').replace(/^clips\//, '')))];
+  toast(`Auto-cut ${fmt(secs, 0)} with nobody in frame${gone ? ` (${gone} clip${gone > 1 ? 's' : ''} had nobody at all)` : ''} from ${names.length > 2 ? names.length + ' clips' : names.join(', ')} · ⌘Z undoes`);
 }
 async function refresh() { if (P) setProject(await api('GET', `/api/projects/${P.name}`)); }
 setInterval(async () => { if (!P || job || sheetOpen() || playing) return; try { const p = await api('GET', `/api/projects/${P.name}`); if (p.yaml !== lastYaml) setProject(p); } catch { } }, 3000);
@@ -159,7 +207,7 @@ const AUD = (() => {
     let voActive = false, anyVoDuck = false;
     for (const { v, el } of vos) {
       const spd = v.speed || 1;      // narration or a clip's sound unlinked from its picture: the part of its file from `in`, at its speed
-      const active = t >= v.at && t < v.at + (v.duration || 0) && spd <= 16;
+      const active = t >= v.at && t < v.at + (v.duration || 0) && spd <= 16 && !(LIVE.noVoice && v.kind !== 'clip');
       if (active) { voActive = true; if (v.duck_clips) anyVoDuck = true; }
       const want = (v.in || 0) + (t - v.at) * spd;
       if (play && active) {
@@ -185,7 +233,7 @@ const AUD = (() => {
       if (play) { const want = (t + (P.music.start || 0)); if (music.paused || (music.duration && Math.abs(((music.currentTime - want) % music.duration)) > 0.5)) { try { music.currentTime = music.duration ? want % music.duration : want; } catch { } music.play().catch(() => { }); } }
       else if (!music.paused) music.pause();
     }
-    return { clip: anyVoDuck ? 0.35 : 1 };
+    return { clip: anyVoDuck || LIVE.duck ? 0.35 : 1 };
   }
   function pause() { if (music) music.pause(); vos.forEach(x => x.el.pause()); stings.forEach(x => x.el.pause()); }
   return { reset, projectChanged, sync, pause };
@@ -197,7 +245,7 @@ const VP = (() => {
   cards.forEach(c => c.classList.add('tcard'));
   const owner = new Map();   // element -> segment id it currently shows
   let rendered = false;
-  const useRendered = () => !!(P && P.preview && !P.preview.stale);
+  const useRendered = () => !LIVE.forceLive && !!(P && P.preview && !P.preview.stale);
   const setSrc = (v, url) => { if (v.dataset.url !== url) { v.dataset.url = url; v.src = url; v.load(); } };
   // channel routing for one-sided takes (a mic on the right channel only): the element plays through Web
   // Audio and the chosen channel is copied to both ears, like render.py's pan filter. An element is hooked
@@ -1144,7 +1192,7 @@ function addTitleSheet() {
     <div class="foot"><button class="pill" data-close>Cancel</button><button class="pill primary" id="s_ok">Add</button></div>`);
   $('#s_ok').onclick = () => guard(async () => { let at = $('#m_at').value; at = at === 'after' ? P.timeline.findIndex(s => s.id === sel) + 1 : at === '' ? null : +at; const p = await api('POST', `/api/projects/${P.name}/segments`, { kind: 'title', text: $('#m_t').value || 'Title', subtitle: $('#m_s').value, duration: +$('#m_d').value, at }); setProject(p); closeSheet(); const ns = at == null ? p.timeline[p.timeline.length - 1] : p.timeline[at]; if (ns) { select(ns.id); seek(ns.placed.start, true); } });
 }
-async function pickMusic() { await guard(async () => { const r = await api('POST', '/api/pick', { kind: 'music' }); if (r.paths[0]) await patchProject({ music: { file: r.paths[0] } }); }); }
+async function pickMusic() { await guard(async () => { const r = await pickPaths('music'); if (r.paths[0]) await patchProject({ music: { file: r.paths[0] } }); }); }
 
 // ================================================================== inspector
 function openInspector() { $('#app').classList.add('with-inspector'); $('#inspector').classList.remove('hidden'); setTimeout(() => { renderTimeline(); VP.fitCanvas(); }, 220); }
@@ -1205,7 +1253,7 @@ function renderInspector() {
     else { inp.onchange = commit; inp.onkeydown = e => { if (e.key === 'Enter') inp.blur(); }; }
   });
   if ($('#titleColorsReset')) $('#titleColorsReset').onclick = () => patchSeg(s.id, { bg: '', fg: '' });
-  if ($('#imgPick')) $('#imgPick').onclick = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'image' }); if (r.paths[0]) await patchSeg(s.id, { image: r.paths[0] }); });
+  if ($('#imgPick')) $('#imgPick').onclick = () => guard(async () => { const r = await pickPaths('image'); if (r.paths[0]) await patchSeg(s.id, { image: r.paths[0] }); });
   if ($('#imgClear')) $('#imgClear').onclick = () => patchSeg(s.id, { image: '' });
   if ($('#muteChk')) $('#muteChk').onchange = e => patchSeg(s.id, { mute: e.target.checked });
   if ($('#segUnlink')) $('#segUnlink').onclick = () => unlinkSeg(s.id);
@@ -1316,7 +1364,7 @@ function pipInspectorHtml(s) {
 }
 function bindPipInspector(s) {
   const lay = pipLayoutOf(s), anchor = pipAnchorOf(s);
-  if ($('#pipAdd')) $('#pipAdd').onclick = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'files' }); if (r.paths[0]) { await patchSeg(s.id, { pip: { clip: r.paths[0] }, pip_layout: 'full' }); toast('Video added over the clip — pick “Small inset” to put it in a frame instead'); } });
+  if ($('#pipAdd')) $('#pipAdd').onclick = () => guard(async () => { const r = await pickPaths('files'); if (r.paths[0]) { await patchSeg(s.id, { pip: { clip: r.paths[0] }, pip_layout: 'full' }); toast('Video added over the clip — pick “Small inset” to put it in a frame instead'); } });
   if ($('#pipLib')) $('#pipLib').onclick = () => { seek(s.placed.start, true); lsSet('kv.trWhere', 'over'); openLibrary('clips'); };
   if ($('#pipVol')) $('#pipVol').onchange = e => patchSeg(s.id, { pip: { volume: +e.target.value } });
   bindSpeed('pipSpeed', v => patchSeg(s.id, { pip: { speed: v } }));
@@ -1466,12 +1514,17 @@ function renderMusicInspector(el, close) {
 }
 
 // ================================================================== add menu / library
+$('#pickBtn').onclick = () => openPicker();
 $('#addBtn').onclick = e => popover(e.currentTarget, [
-  { label: 'From Immich…', fn: () => openLibrary('immich') },
+  { label: "Pick the day's clips…", k: 'P', fn: () => openPicker() },
+  { label: "This week's footage → first pass…", fn: () => openPicker({}) },
+  { label: 'Put clips in shooting order', fn: () => guard(async () => { const r = await api('POST', `/api/projects/${P.name}/sort`); setProject(r); toast(r.moved ? 'Clips are in the order they were shot (⌘Z undoes)' : 'Already in shooting order'); }) },
+  { label: 'From Immich (any clip)…', fn: () => openLibrary('immich') },
   { label: 'From files…', fn: () => openLibrary('files') },
   { label: 'Record camera…', k: 'R', fn: () => openRecorder('clip') },
   { label: 'Record screen (+ camera)…', fn: () => openRecorder('screen') },
   { label: 'Record voiceover…', fn: () => openRecorder('voiceover') },
+  { label: 'Narrate the whole vlog…', k: 'N', fn: () => openNarrate() },
   '-',
   { label: 'Title card', fn: addTitleSheet },
   { label: 'Picture over the video…', k: '⌘V pastes', fn: () => pickImages() },
@@ -1554,7 +1607,7 @@ async function musicSheet() {
   };
   const choose = sg => { stopAudio(); MS.song = sg; MS.start = 0; $('#ms_cont').checked = (P.stings || []).some(m => m.file === sg.file && m.at != null); paint(); };
   const pickFile = path => guard(async () => {
-    const r = path ? { paths: [path] } : await api('POST', '/api/pick', { kind: 'music' }); if (!r.paths[0]) return;
+    const r = path ? { paths: [path] } : await pickPaths('music'); if (!r.paths[0]) return;
     const sg = await api('POST', `/api/projects/${P.name}/songs`, { path: r.paths[0] });
     if (!MS.songs.some(x => x.file === sg.file)) { MS.songs.push(sg); const o = document.createElement('option'); o.value = sg.file; o.textContent = sg.name; $('#ms_song').insertBefore(o, $('#ms_song option[value=__pick]')); }
     $('#ms_song').value = sg.file; choose(sg);
@@ -1604,8 +1657,8 @@ function renderLib(tab) {
   const b = $('#libBody');
   if (tab === 'files') {
     b.innerHTML = `<div class="actions"><button class="pill" id="pickFiles">Choose files…</button><button class="pill" id="pickFolder">Choose a folder…</button></div><div class="drop" id="dropZone">…or drop videos anywhere in the window</div><p class="muted">Clips are copied into the project and ordered by the time they were shot.</p>`;
-    $('#pickFiles').onclick = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'files' }); if (r.paths.length) importPaths(r.paths); });
-    $('#pickFolder').onclick = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'folder' }); if (r.paths.length) importPaths(r.paths); });
+    $('#pickFiles').onclick = () => guard(async () => { if (await isRemote()) { const fs = await chooseLocalFiles('files'); if (fs.length) uploadVideos(fs); return; } const r = await pickPaths('files'); if (r.paths.length) importPaths(r.paths); });
+    $('#pickFolder').onclick = () => guard(async () => { if (await isRemote()) { const fs = await chooseLocalFiles('folder'); if (fs.length) uploadVideos(fs); else toast('No videos in that folder'); return; } const r = await pickPaths('folder'); if (r.paths.length) importPaths(r.paths); });
   } else if (tab === 'clips') {
     b.innerHTML = P.clips.length ? `<div class="cards">${P.clips.map(c => `<div class="card ${c.in_timeline ? 'inproj' : ''}" data-src="${esc(c.src)}" title="Click to pick the part you want">${c.thumb_url ? `<img src="${c.thumb_url}">` : '<div class="noimg">…</div>'}<div class="ci">${esc(c.name)}${c.media ? ` · ${fmt(c.media.duration)}` : ''}</div>${c.in_timeline ? '<span class="badge">in timeline</span>' : ''}<button class="quick" title="Add the whole clip to the end">+ whole</button></div>`).join('')}</div><p class="muted">Click a clip to pick the part you want. <b>+ whole</b> adds all of it.</p>` : '<div class="hint">No clips in this project yet.</div>';
     $$('.card', b).forEach(c => c.onclick = e => {
@@ -1641,7 +1694,7 @@ async function importPaths(paths) {
 async function importImmich(assets) {
   if (!assets.length) return toast('Nothing to add');
   closeSheet(); const trim = trimOnImport();
-  await guard(async () => { const j = await api('POST', `/api/projects/${P.name}/import-immich`, { assets: assets.map(a => ({ id: a.id, filename: a.filename })), add: !trim }); watchJob(j, async done => { await refresh(); if (trim && done.added && done.added.length) openTrimmer(done.added); else toast(`Added ${assets.length} clip(s)`); }); });
+  await guard(async () => { const j = await api('POST', `/api/projects/${P.name}/import-immich`, { assets: assets.map(a => ({ id: a.id, filename: a.filename, created_utc: a.created_utc, device: a.device })), add: !trim }); watchJob(j, async done => { await refresh(); if (trim && done.added && done.added.length) openTrimmer(done.added); else toast(`Added ${assets.length} clip(s)`); }); });
 }
 // whole-window drop of files
 let dragDepth = 0;
@@ -1654,12 +1707,14 @@ window.addEventListener('drop', e => {
   const all = [...e.dataTransfer.files];
   const pics = all.filter(f => /^image\//.test(f.type) || /\.(jpe?g|png|webp|heic|heif|gif)$/i.test(f.name)), vids = all.filter(f => !pics.includes(f));
   if (pics.length) uploadImages(pics, e.target.closest && e.target.closest('#tl') ? xToT(contentX(e)) : T);
-  if (!vids.length) return;
+  if (vids.length) uploadVideos(vids);
+});
+function uploadVideos(vids) {
   const fd = new FormData(); for (const f of vids) fd.append('files', f);
   toast(`Uploading ${vids.length} file(s)…`);
   const trim = trimOnImport();
-  guard(async () => { const r = await api('POST', `/api/projects/${P.name}/upload?add=${!trim}`, fd); setProject(r.project); closeSheet(); if (trim && r.added.length) openTrimmer(r.added); else toast(`Imported ${r.added.length} clip(s)`); });
-});
+  return guard(async () => { const r = await api('POST', `/api/projects/${P.name}/upload?add=${!trim}`, fd); setProject(r.project); closeSheet(); if (trim && r.added.length) openTrimmer(r.added); else toast(`Imported ${r.added.length} clip(s)`); });
+}
 
 // ================================================================== pictures over the video (the images track)
 // Each picture shows for a while, full screen or in a box. They sit on the pink lane above the clips
@@ -1754,7 +1809,7 @@ async function uploadImages(list, at = T) {
     toast(`${p.new_ids.length > 1 ? `${p.new_ids.length} pictures` : 'Picture'} added at ${fmt(at)} · drag it on the timeline or on the video`);
   });
 }
-const pickImages = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'images' }); if (r.paths.length) await addImages(r.paths, T); });
+const pickImages = () => guard(async () => { const r = await pickPaths('images'); if (r.paths.length) await addImages(r.paths, T); });
 document.addEventListener('paste', e => {
   if (!P || sheetOpen()) return;
   const tag = document.activeElement && document.activeElement.tagName; if (tag === 'INPUT' || tag === 'TEXTAREA') return;
@@ -1906,7 +1961,7 @@ function renderImageInspector(el, L, close) {
     field('Fade in / out (seconds)', `<input type="number" id="imFade" step="0.05" min="0" max="2" value="${L.fade}" style="width:70px">`) +
     `<div class="sep"></div><div class="actions"><button class="link" id="imFront" title="Draw it above the other pictures">Bring to front</button><button class="link" id="imDup">Duplicate</button><span class="spacer"></span><button class="link danger" id="imDel">Delete</button></div>`;
   $('#inspClose').onclick = () => { selImg = null; renderTimeline(); renderInspector(); VP.sync(T, true); };
-  $('#imChange').onclick = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'image' }); if (r.paths[0]) await patchImage(L.id, { file: r.paths[0] }); });
+  $('#imChange').onclick = () => guard(async () => { const r = await pickPaths('image'); if (r.paths[0]) await patchImage(L.id, { file: r.paths[0] }); });
   $('#imAt').onchange = e => patchImage(L.id, { at: e.target.value }); $('#imAt').onkeydown = e => { if (e.key === 'Enter') e.target.blur(); };
   $('#imAtPh').onclick = () => patchImage(L.id, { at: T });
   $('#imFor').onchange = e => patchImage(L.id, { for: Math.max(0.3, +e.target.value || 3) });
@@ -2199,18 +2254,18 @@ function trimKey(e) {
 function watchJob(j, onDone) {
   job = j; const bar = $('#jobBar'); bar.classList.remove('hidden'); $('#doneBar').classList.add('hidden');
   $('#renderPreviewBtn').disabled = $('#exportBtn').disabled = true; clearInterval(pollTimer);
-  const label = { preview: 'Rendering preview', render: 'Exporting', import: 'Importing' }[j.kind] || j.kind;
+  const label = { preview: 'Rendering preview', render: 'Exporting', import: 'Importing', firstpass: 'First pass' }[j.kind] || j.kind;
   const t0 = Date.now();
   pollTimer = setInterval(async () => {
     try { j = await api('GET', `/api/jobs/${j.id}`); } catch { return; }
-    const pct = Math.round(j.progress * 100); const el = (Date.now() - t0) / 1000; const eta = j.progress > 0.05 ? Math.round(el / j.progress - el) : null;
+    const pct = Math.round(j.progress * 100); const el = (Date.now() - t0) / 1000; const eta = j.progress > 0.05 && j.kind !== 'firstpass' ? Math.round(el / j.progress - el) : null;   // a first pass says its own
     $('#jobBar .fill').style.width = `${pct}%`;
     $('#jobBar .msg').textContent = `${label} · ${pct}%${eta != null && eta > 1 ? ` · about ${eta}s left` : ''}${j.message ? ' · ' + j.message : ''}`;
     if (j.status !== 'running') {
       clearInterval(pollTimer); job = null; bar.classList.add('hidden'); $('#renderPreviewBtn').disabled = $('#exportBtn').disabled = false;
       if (j.status === 'error') toast(`${label} failed: ${j.error.split('\n').slice(-2).join(' ')}`, true);
       else if (j.status === 'cancelled') toast('Cancelled');
-      else { (j.warnings || []).forEach(w => toast(w, true)); if (onDone) await onDone(j); }
+      else { if (j.kind !== 'firstpass') (j.warnings || []).forEach(w => toast(w, true)); if (onDone) await onDone(j); }   // a first pass shows its warnings in its result
     }
   }, 400);
 }
@@ -2234,8 +2289,9 @@ $('#exportBtn').onclick = e => {
   const cur = P.output;
   popover(e.currentTarget, PRESETS.map(pr => ({ label: pr.label, k: pr.desc, sel: pr.output.resolution === cur.resolution && pr.output.codec === cur.codec && pr.output.quality === cur.quality && !!pr.output.hdr === !!cur.hdr, fn: () => guard(async () => { await patchProject({ output: pr.output }); startRender('render'); }) })));
 };
-$('#revealBtn').onclick = () => P.final && api('POST', '/api/reveal', { path: P.final.path });
-$('#openBtn').onclick = () => P.final && api('POST', '/api/open', { path: P.final.path });
+$('#revealBtn').onclick = async () => { if (!P.final) return; if (await isRemote()) downloadUrl(P.final.url, P.final.path.split('/').pop()); else api('POST', '/api/reveal', { path: P.final.path }); };
+$('#openBtn').onclick = async () => { if (!P.final) return; if (await isRemote()) window.open(P.final.url, '_blank'); else api('POST', '/api/open', { path: P.final.path }); };
+isRemote().then(r => { if (r) $('#revealBtn').textContent = 'Download'; }).catch(() => { });
 $('#doneClose').onclick = () => $('#doneBar').classList.add('hidden');
 
 // ================================================================== script / settings / projects / help
@@ -2280,10 +2336,10 @@ async function openSettings(tab) {
     </div>
     <div class="foot"><button class="pill" data-close>Cancel</button><button class="pill primary" id="s_ok">Save</button></div>`);
   $$('.tabs .tab').forEach(b => b.onclick = () => { $$('.tabs .tab').forEach(x => x.classList.toggle('active', x === b)); $('#setVlog').classList.toggle('hidden', b.dataset.t !== 'vlog'); $('#setApp').classList.toggle('hidden', b.dataset.t !== 'app'); });
-  $('#s_mastPick').onclick = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'image' }); if (r.paths[0]) $('#s_mast').value = r.paths[0]; });
-  $('#s_stingPick').onclick = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'music' }); if (r.paths[0]) $('#s_sting').value = r.paths[0]; });
+  $('#s_mastPick').onclick = () => guard(async () => { const r = await pickPaths('image'); if (r.paths[0]) $('#s_mast').value = r.paths[0]; });
+  $('#s_stingPick').onclick = () => guard(async () => { const r = await pickPaths('music'); if (r.paths[0]) $('#s_sting').value = r.paths[0]; });
   if ($('#v_calib')) $('#v_calib').onclick = () => openCalibration('');
-  if (P) { $('#v_rename').onclick = () => { closeSheet(); renameSheet(); }; $('#openFolder').onclick = () => api('POST', '/api/open', { path: P.folder }); $('#delProj').onclick = () => { if (!confirm(`Move “${P.name}” to the Trash?`)) return; guard(async () => { await api('DELETE', `/api/projects/${P.name}`); closeSheet(); localStorage.removeItem('kv.project'); P = null; await loadProjects(); }); }; }
+  if (P) { $('#v_rename').onclick = () => { closeSheet(); renameSheet(); }; $('#openFolder').onclick = async () => { if (await isRemote()) toast(`On the server: ${P.folder}`); else api('POST', '/api/open', { path: P.folder }); }; $('#delProj').onclick = () => { if (!confirm(`Move “${P.name}” to the Trash?`)) return; guard(async () => { await api('DELETE', `/api/projects/${P.name}`); closeSheet(); localStorage.removeItem('kv.project'); P = null; await loadProjects(); }); }; }
   $('#s_ok').onclick = () => guard(async () => {
     await api('PUT', '/api/settings', { immich_url: $('#s_url').value, immich_api_key: $('#s_key').value, vlogs_dir: $('#s_dir').value, default_title_subtitle: $('#s_sub').value, default_title_kicker: $('#s_kick').value, masthead_image: $('#s_mast').value, intro_black_hold: +$('#s_hold').value || 0, intro_masthead_seconds: +$('#s_ms').value || 2.5, intro_title_seconds: +$('#s_ts').value || 2, intro_sting: $('#s_sting').value, intro_sting_start: parseTime($('#s_stingStart').value), intro_sting_volume: +$('#s_stingVol').value || 0, default_music: $('#s_music').value, default_orientation: $('#s_or').value, default_transition: $('#s_tr').value });
     if (P && $('#v_title').value.trim() && $('#v_title').value.trim() !== P.title) setProject((await api('POST', `/api/projects/${P.name}/rename`, { title: $('#v_title').value.trim() })).project);
@@ -2332,25 +2388,59 @@ function renameSheet() {
     toast(`Now “${r.project.title}”${r.name !== P.name ? ` in ${r.name}` : ''}`);
   });
 }
-$('#welcomeNew').onclick = newProjectSheet;
-async function newProjectSheet() {
-  const today = new Date().toISOString().slice(0, 10);
+$('#welcomeNew').onclick = () => newProjectSheet('day');
+$('#welcomeWeek').onclick = () => newProjectSheet('week');
+/* New vlog: "This week's footage" (a vlog named after the week's first day, "2026-11-21-week", titled "Week of
+   Nov 21"; opens the picker on the whole week, where F makes the first pass) or "One day" (the daily vlog).
+   The choice is remembered (kv.newKind). */
+async function newProjectSheet(kind) {
+  kind = kind === 'week' || kind === 'day' ? kind : lsGet('kv.newKind', 'week');
+  const today = todayIso();
   const imm = await api('GET', '/api/immich/status').catch(() => ({ ok: false }));
-  sheet(`<h2>New vlog</h2>${field('Date / folder', `<input id="m_n" type="text" value="${today}">`)}${field('Title', `<input id="m_t" type="text" placeholder="${new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}">`)}
+  let wk = pkDefaultWeek();
+  const dayTitle = new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+  sheet(`<h2>New vlog</h2>
+    <div class="np-kinds">
+      <button class="np-kind" data-k="week"><i class="np-ic"><svg viewBox="0 0 22 18" width="22" height="18"><rect x="1" y="1" width="20" height="16" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.6"/>${[3, 5, 2, 6, 7, 4, 5].map((h, k) => `<rect x="${3.6 + k * 2.2}" y="${13 - h}" width="1.4" height="${h}" rx=".7" fill="currentColor"/>`).join('')}</svg></i><b>This week's footage</b><span id="np_wk"></span><em>Everything from the week, cut into one vlog you narrate over</em></button>
+      <button class="np-kind" data-k="day"><i class="np-ic"><svg viewBox="0 0 22 18" width="22" height="18"><circle cx="11" cy="9" r="3.6" fill="currentColor"/><g stroke="currentColor" stroke-width="1.6" stroke-linecap="round">${[0, 1, 2, 3, 4, 5, 6, 7].map(k => { const a = k * Math.PI / 4, c = Math.cos(a), s = Math.sin(a); return `<line x1="${(11 + 5.8 * c).toFixed(1)}" y1="${(9 + 5.8 * s).toFixed(1)}" x2="${(11 + 7.6 * c).toFixed(1)}" y2="${(9 + 7.6 * s).toFixed(1)}"/>`; }).join('')}</g></svg></i><b>One day</b><span>${esc(dayTitle)}</span><em>The daily vlog: pick that day's clips</em></button>
+    </div>
+    <div class="np-week" id="np_wrow"><button class="iconbtn" id="np_prev" title="A week earlier">‹</button><span id="np_wlbl"></span><button class="iconbtn" id="np_next" title="A week later">›</button></div>
+    ${field('Folder', `<input id="m_n" type="text" value="${today}">`)}${field('Title', `<input id="m_t" type="text" placeholder="${esc(dayTitle)}">`)}
     <div class="check"><input type="checkbox" id="m_o" checked><label for="m_o">Start with the intro (masthead → black → date card)</label></div>
-    <div class="check"><input type="checkbox" id="m_i" ${imm.ok ? 'checked' : 'disabled'}><label for="m_i">Add that day's clips from Immich${imm.ok ? '' : ' <span class="muted">(not connected)</span>'}</label></div>
+    <div class="check" id="m_irow"><input type="checkbox" id="m_i" ${imm.ok ? 'checked' : 'disabled'}><label for="m_i"><span id="m_ilbl">Pick that day's clips</span>${imm.ok ? '' : ' <span class="muted">(Immich not connected)</span>'}</label></div>
     <div class="foot"><button class="pill" data-close>Cancel</button><button class="pill primary" id="s_ok">Create</button></div>`);
+  let typed = false;
+  $('#m_n').oninput = $('#m_t').oninput = () => { typed = true; };
+  const paint = () => {
+    $$('.np-kind').forEach(b => b.classList.toggle('on', b.dataset.k === kind));
+    $('#np_wrow').classList.toggle('hidden', kind !== 'week');
+    const lbl = pkRangeLabel(wk.start, wk.end);
+    $('#np_wk').textContent = lbl; $('#np_wlbl').textContent = lbl;
+    $('#m_ilbl').textContent = kind === 'week' ? "Pick the week's clips (then F makes the first pass)" : "Pick that day's clips";
+    $('#s_ok').textContent = kind === 'week' ? 'Create and pick the week' : 'Create';
+    if (!typed) {
+      $('#m_n').value = kind === 'week' ? pkWeekName(wk.start) : today;
+      $('#m_t').value = ''; $('#m_t').placeholder = kind === 'week' ? pkWeekTitle(wk.start) : dayTitle;
+    }
+  };
+  $$('.np-kind').forEach(b => b.onclick = () => { kind = b.dataset.k; lsSet('kv.newKind', kind); typed = false; paint(); });
+  $('#np_prev').onclick = () => { wk = { start: pkShift(wk.start, -7), end: pkShift(wk.end, -7) }; typed = false; paint(); };
+  $('#np_next').onclick = () => { wk = { start: pkShift(wk.start, 7), end: pkShift(wk.end, 7) }; typed = false; paint(); };
+  paint();
   $('#s_ok').onclick = () => guard(async () => {
     const trim = trimOnImport();
-    const r = await api('POST', '/api/projects', { name: $('#m_n').value, title: $('#m_t').value || null, opening: $('#m_o').checked, pull_immich: $('#m_i').checked, trim });
+    const pick = $('#m_i') && $('#m_i').checked;
+    const week = kind === 'week';
+    const title = $('#m_t').value.trim() || (week ? pkWeekTitle(wk.start) : null);
+    const r = await api('POST', '/api/projects', { name: $('#m_n').value.trim(), title, opening: $('#m_o').checked, pull_immich: false, trim });
     closeSheet(); await loadProjects(r.project.name);
-    if (r.job) watchJob(r.job, async done => { await refresh(); if (trim && done.added && done.added.length) openTrimmer(done.added); else toast('Clips added'); });
-    else if ($('#m_i') && $('#m_i').checked) toast('No videos on that day in Immich');
+    if (week && pick) openPicker({ start: wk.start, end: wk.end });
+    else if (pick) openPicker(/^\d{4}-\d\d-\d\d$/.test(r.project.name) ? r.project.name : r.project.date);
   });
 }
 $('#helpBtn').onclick = showHelp;
 function showHelp() {
-  const rows = [['space', 'play / pause'], ['I / O', 'mark in / out at the playhead'], ['X', 'mark the whole clip under the playhead'], ['⌫', 'cut out the marked part (no marks: delete the selected segment)'], ['K', 'keep only the marked part of the clip(s)'], ['S', 'split at the playhead (also C, ⌘K)'], ['Q / W', 'trim the clip\'s start / end to the playhead'], ['T', 'cut to a title card here'], ['← →', 'step one frame (⇧ for a second)'], ['↑ ↓', 'select previous / next segment (⇧ extends the selection)'], ['⇧-click / ⌘-click', 'select a range of clips / add or take out one (groups come along)'], ['⌘A', 'select every clip'], ['⌘G / ⇧⌘G', 'group the selected clips so they select and move together / ungroup'], ['⌘J', 'merge the selected pieces of a clip back into one seamless clip'], ['⌘L', 'unlink a clip\'s sound from its picture (it gets its own block on A2) / link it back'], ['[ ]', 'move the selected segment(s)'], ['R', 'record (Space during a recording drops a marker)'], ['M', 'add / remove a marker at the playhead'], [', .', 'jump to the previous / next marker'], ['⌘V', 'paste a picture over the video at the playhead'], ['⌘Z / ⇧⌘Z', 'undo / redo'], ['⌘+ ⌘− ⌘0', 'zoom the timeline / fit'], ['esc', 'clear the marks / deselect / close'], ['F', 'fullscreen player'], ['⌘⏎', 'render preview'], ['⇧⌘⏎', 'export'], ['⌘N', 'new vlog']];
+  const rows = [['space', 'play / pause'], ['I / O', 'mark in / out at the playhead'], ['X', 'mark the whole clip under the playhead'], ['⌫', 'cut out the marked part (no marks: delete the selected segment)'], ['K', 'keep only the marked part of the clip(s)'], ['S', 'split at the playhead (also C, ⌘K)'], ['Q / W', 'trim the clip\'s start / end to the playhead'], ['T', 'cut to a title card here'], ['← →', 'step one frame (⇧ for a second)'], ['↑ ↓', 'select previous / next segment (⇧ extends the selection)'], ['⇧-click / ⌘-click', 'select a range of clips / add or take out one (groups come along)'], ['⌘A', 'select every clip'], ['⌘G / ⇧⌘G', 'group the selected clips so they select and move together / ungroup'], ['⌘J', 'merge the selected pieces of a clip back into one seamless clip'], ['⌘L', 'unlink a clip\'s sound from its picture (it gets its own block on A2) / link it back'], ['[ ]', 'move the selected segment(s)'], ['R', 'record (Space during a recording drops a marker)'], ['N', 'narrate: the voiceover booth (Space records / pauses, ← → segments, R redoes a segment)'], ['M', 'add / remove a marker at the playhead'], [', .', 'jump to the previous / next marker'], ['⌘V', 'paste a picture over the video at the playhead'], ['⌘Z / ⇧⌘Z', 'undo / redo'], ['⌘+ ⌘− ⌘0', 'zoom the timeline / fit'], ['esc', 'clear the marks / deselect / close'], ['F', 'fullscreen player'], ['⌘⏎', 'render preview'], ['⇧⌘⏎', 'export'], ['⌘N', 'new vlog']];
   sheet(`<h2>Keyboard</h2><div class="kbd-grid">${rows.map(([k, d]) => `<kbd>${k}</kbd><span>${d}</span>`).join('')}</div><p class="muted" style="margin-top:14px">Click the ruler to jump there (the faint red line shows where a click lands); drag the red playhead, or drag on the ruler while paused, to scrub — while playing, the playhead only moves when you let go. Shift-drag the ruler to mark a range and drag its edges to adjust it. Double-click a clip to re-trim it against the whole source. Pictures over the video sit on the pink lane above the clips: drag them to move, drag their ends to change how long they show, and drag them on the video to place them (corners resize). Drag the blue handles on a selected clip to trim, drag blocks to reorder. Music lives on the orange lane, anchored to the clips: splitting a clip keeps the song playing over both halves; select the music and use <b>✂ Split at playhead</b> to make pieces you can fade or delete on their own. <b>Log / Linear</b> switches how wide clips are drawn; ⌘-scroll zooms.</p><div class="foot"><button class="pill" data-close>Close</button></div>`);
 }
 
@@ -2368,7 +2458,7 @@ function pickMime(kind) {
   return c.find(m => MediaRecorder.isTypeSupported(m)) || '';
 }
 async function openRecorder(mode = 'clip') {
-  if (!navigator.mediaDevices) return toast('Recording needs a secure context (localhost is fine)', true);
+  if (!navigator.mediaDevices) return toast('Recording needs a secure page: open https://videos.kmicinski.com (or localhost)', true);
   stop();
   const portrait = P.layout && P.layout.orientation === 'portrait';
   REC.mode = mode;
@@ -2719,6 +2809,8 @@ document.addEventListener('keydown', e => {
     case 'w': ctxActions.trimEnd(); break;
     case 't': ctxActions.title(); break;
     case 'r': openRecorder('clip'); break;
+    case 'p': openPicker(); break;
+    case 'n': if (typeof openNarrate === 'function') openNarrate(); break;
     case 'f': { const c = $('#canvas'); document.fullscreenElement ? document.exitFullscreen() : c.requestFullscreen && c.requestFullscreen(); break; }
     case '?': showHelp(); break;
     case 'Backspace': case 'Delete': e.preventDefault(); if (markRange()) cutRange(); else if (SELS.size > 1) removeSel(); else if (s) $('#segDelete').click(); else if (selImg) deleteImage(selImg); else if (selVo) $('#voDel').click(); else if (selSting) $('#stDel').click(); break;
@@ -2735,4 +2827,20 @@ document.addEventListener('fullscreenchange', () => VP.fitCanvas());
 window.addEventListener('resize', () => { if (P) { renderTimeline(); VP.fitCanvas(); } });
 
 // ================================================================== boot
-(async () => { await guard(loadProjects); })();
+// `?record` (or `?record=screen` / `?record=voiceover`) is the quick-capture launch: open today's vlog
+// (made with the intro if it doesn't exist yet), put the playhead at the end so takes pile up in order,
+// and open the recorder with the camera live. The Mac's "Record vlog" launcher opens this URL.
+async function quickRecord(mode) {
+  const d = new Date(), today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const list = await api('GET', '/api/projects');
+  if (!list.some(p => p.name === today)) await api('POST', '/api/projects', { name: today, opening: true });
+  await loadProjects(today);
+  seek(total(), true);
+  await openRecorder(['screen', 'voiceover'].includes(mode) ? mode : 'clip');
+}
+(async () => {
+  const q = new URLSearchParams(location.search);
+  if (!q.has('record')) return guard(loadProjects);
+  history.replaceState(null, '', location.pathname);   // a reload is then an ordinary launch
+  await guard(() => quickRecord(q.get('record')));
+})();

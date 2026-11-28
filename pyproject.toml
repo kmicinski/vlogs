@@ -21,6 +21,15 @@ dependencies = [
 [project.scripts]
 vlog = "krisvideos.cli:main"
 
+[project.optional-dependencies]
+ai = [
+    "faster-whisper>=1.2.1",
+    "nvidia-cublas-cu12>=12.9.3.13",
+    "nvidia-cudnn-cu12>=9,<10",
+    "transformers>=4.46",
+    "ultralytics>=8.4.220",
+]
+
 [build-system]
 requires = ["uv_build>=0.13.4,<0.14.0"]
 build-backend = "uv_build"

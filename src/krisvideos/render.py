@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from . import hw
 from . import media, titles
 from .config import Config, lens_for
 from .probe import MediaInfo, probe
@@ -75,7 +76,7 @@ class Plan:
     cmd: list[str]
     output: Path
     layout: Layout
-    hdr_mode: str = "vt"
+    hdr_mode: str = hw.DEFAULT_HDR_MODE
     warnings: list[str] = field(default_factory=list)
 
 
@@ -225,11 +226,11 @@ def locate(layout: Layout, t: float) -> tuple[Placed | None, float]:
 
 def _hdr_chain(mode: str, fit_w: int, fit_h: int) -> str:
     """HDR source → SDR picture (an SDR export). "vt" is Apple's own conversion on the VideoToolbox hardware (the
-    same picture Photos/QuickTime make of the clip on an SDR screen); "sw" is the software fallback: linear light,
-    a Hable curve, back to BT.709 (zscale + tonemap; this ffmpeg's swscale has no colour-managed scaling)."""
-    if mode == "vt":
-        return (f"hwupload,scale_vt=w={fit_w}:h={fit_h}:color_matrix=bt709:color_primaries=bt709:"
-                f"color_transfer=bt709,hwdownload,format=p010le,")
+    same picture Photos/QuickTime make of the clip on an SDR screen), "zs" the Linux twin (`hw.hdr_chain`), "sw" the
+    last-resort software fallback: linear light, a Hable curve, back to BT.709 (zscale + tonemap; swscale has no
+    colour-managed scaling in these ffmpegs)."""
+    if mode in ("vt", "zs"):
+        return ",".join(hw.hdr_chain(mode, fit_w, fit_h)) + ","
     if mode == "sw":
         return (f"zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,"
                 f"zscale=t=bt709:m=bt709:r=tv,format=yuv420p,scale={fit_w}:{fit_h}:flags=bicubic,")
@@ -254,13 +255,40 @@ def _hdr_passthrough(info: MediaInfo) -> str:
     return ""
 
 
-def _hwdec(info: MediaInfo, hdr_mode: str, want_v: bool = True) -> list[str]:
-    """Decode an HDR HEVC file on the VideoToolbox hardware when its tone-map runs there too: the 10-bit
-    software decode was the biggest CPU cost of a B-roll shard (23% faster measured). The software HDR
-    fallback (hdr_mode "sw") decodes in software as well."""
-    if want_v and hdr_mode == "vt" and info.hdr and (info.codec or "").lower() in ("hevc", "h265"):
-        return ["-hwaccel", "videotoolbox"]
-    return []
+_no_gpu_decode = threading.local()     # set while a plan is rebuilt after the GPU could not take its decoders
+_cpu_only = threading.Event()          # set while a whole render is redone on the CPU (its shards run on other threads)
+GPU_DECODE_SHARDS = 3                  # shards decoding on NVDEC at once: an HEVC 10-bit decoder holds up to ~1.5 GB
+_gpu_decode_slots = threading.BoundedSemaphore(GPU_DECODE_SHARDS)
+GPU_DECODE_ERRORS = ("CUDA_ERROR", "No device available for decoder", "Hardware device setup failed",
+                     "Failed setup for format cuda", "cuCtxCreate")
+KEYFRAMES_ONLY_MARGIN = 1.25   # decode keyframes only when the output wants a frame at most every 1/1.25 GOPs
+
+
+def _hwdec(info: MediaInfo, hdr_mode: str, want_v: bool = True, speed: float = 1.0, path: Path | None = None,
+           fps: float = 30.0) -> list[str]:
+    """Input options that make decoding a clip cheap.
+    Mac: an HDR HEVC file decodes on VideoToolbox when its tone-map runs there too (the 10-bit software decode was
+    the biggest CPU cost of a B-roll shard; the software HDR fallback "sw" decodes in software as well).
+    Linux with an NVIDIA GPU: H.264/HEVC/AV1/VP9 decode on NVDEC (keyframes of a 24-min HEVC clip: 74 s on the CPU,
+    3.6 s on the 3050; ffmpeg falls back to software by itself when the GPU can't take a stream).
+    Both: a timelapse fast enough that the output needs a frame less often than the source has keyframes (an
+    iPhone writes one every ~0.93 s; 60x at 30 fps wants one every 2 s) decodes the keyframes only, instead of
+    every frame of an hour of footage. The frame grid (_grid_chain) clones and drops as usual."""
+    if not want_v:
+        return []
+    out: list[str] = []
+    codec = (info.codec or "").lower()
+    if hw.IS_MAC:
+        if hdr_mode == "vt" and info.hdr and codec in ("hevc", "h265"):
+            out += hw.hwdec_args()
+    elif codec in ("h264", "hevc", "h265", "av1", "vp9") and hw.encoder() == "nvenc" \
+            and not getattr(_no_gpu_decode, "on", False) and not _cpu_only.is_set():
+        out += ["-hwaccel", "cuda"]
+    if speed > 1 and path is not None:
+        gop = hw.keyframe_interval(path)
+        if gop and speed / fps >= gop * KEYFRAMES_ONLY_MARGIN:
+            out += ["-skip_frame", "nokey"]
+    return out
 def lens_params(override, cam: str, lenses: list) -> tuple[float, float] | None:
     """The (k1, k2) barrel-distortion correction for a picture: the clip's own setting (a tuple), nothing
     for "off", else the config `lenses` entry matching the camera label it was recorded with."""
@@ -466,7 +494,7 @@ def window_layout(layout: Layout, t0: float, t1: float) -> Layout:
                   orientation=layout.orientation)
 
 
-def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None, *, window: tuple[float, float] | None = None,
+def build_plan(p: Project, mode: str = "final", hdr_mode: str = hw.DEFAULT_HDR_MODE, infos=None, *, window: tuple[float, float] | None = None,
                part: str = "both", output: Path | None = None, lenses: list | None = None) -> Plan:
     """mode: 'final' or 'preview' (half-res, fast encode). `window` = (t0, t1) renders just that stretch of
     the output timeline (a shard of a parallel export, see render_parallel); `part` = both | video | audio
@@ -571,7 +599,7 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
             seek = ["-ss", f"{seek_at:.3f}"] if seek_at > 0 else []
             src_len = (pl.src_out - pl.src_in) + 0.25 * s.speed
             tone = info.hdr and hdr_mode != "none" and not hdr_out        # HDR footage tone-mapped for an SDR export
-            k = add_input(only + _hwdec(info, hdr_mode if tone else "none", want_v) + seek + ["-t", f"{src_len + back:.3f}", "-i", str(src)])
+            k = add_input(only + _hwdec(info, hdr_mode if tone else "none", want_v, s.speed, src, FPS) + seek + ["-t", f"{src_len + back:.3f}", "-i", str(src)])
             vchain = _grid_chain(FPS, s.speed, back, src_len)
             if s.speed != 1.0:
                 vchain.append(f"setpts=PTS/{s.speed:.6g}")
@@ -597,7 +625,16 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
             else:
                 vchain.append(f"scale={fw}:{fh}:flags=bicubic")
             if (fw, fh) != (W, H):
-                vchain.append(f"pad={W}:{H}:{bx + (bw - fw) // 2}:{by + (bh - fh) // 2}:color=black")
+                ox, oy = bx + (bw - fw) // 2, by + (bh - fh) // 2
+                if p.style.backdrop == "blur" and s.box is None and (fw < W * 0.92 or fh < H * 0.92):
+                    # an upright phone clip in a landscape vlog (or the other way round): the bars get the same
+                    # picture, filled, blurred and dimmed, instead of black. Blurred at 1/8 size: nearly free.
+                    sw, sh = max(2, W // 8 // 2 * 2), max(2, H // 8 // 2 * 2)
+                    vchain.append(f"split=2[fg{i}][bk{i}];[bk{i}]scale={sw}:{sh}:force_original_aspect_ratio=increase,"
+                                  f"crop={sw}:{sh},boxblur=6:2,eq=brightness=-0.10:saturation=0.85,"
+                                  f"scale={W}:{H}:flags=bilinear,setsar=1[bb{i}];[bb{i}][fg{i}]overlay={ox}:{oy}")
+                else:
+                    vchain.append(f"pad={W}:{H}:{ox}:{oy}:color=black")
             if hdr_out and not info.hdr:
                 vchain.append(TO_HLG_YUV)
             vchain.append(f"setsar=1,format={PIX},trim=duration={dur + 0.25:.3f},setpts=PTS-STARTPTS,{exact}")
@@ -622,7 +659,7 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
                 seek = ["-ss", f"{pseek:.3f}"] if pseek > 0 else []
                 psrc_len = (pl.src_out - pl.src_in) * (pip.speed or 1.0) + max(0.0, -pin) + 0.5
                 ptone = pinfo.hdr and hdr_mode != "none" and not hdr_out
-                kp = add_input(only + _hwdec(pinfo, hdr_mode if ptone else "none", want_v) + seek + ["-t", f"{psrc_len + pback:.3f}", "-i", str(ppath)])
+                kp = add_input(only + _hwdec(pinfo, hdr_mode if ptone else "none", want_v, rate, ppath, FPS) + seek + ["-t", f"{psrc_len + pback:.3f}", "-i", str(ppath)])
                 # where (in output seconds from the clip's start) the inset's footage runs out; past that
                 # it dissolves away over PIP_FADE and the clip shows again
                 pend = (pinfo.duration - pin) / rate if pinfo.duration and rate > 0 else dur
@@ -953,26 +990,26 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
     p.ensure_dirs()
     if mode == "preview":
         out = p.out_dir / "preview.mp4"
-        venc = ["-c:v", "h264_videotoolbox", "-b:v", "3M", "-realtime", "1", "-profile:v", "main"]
+        venc = hw.h264("3M", "main", realtime=True)
         aenc = ["-c:a", "aac", "-b:a", "128k"]
     else:
         out = p.out_dir / p.output_filename()
         pixels = W * H * FPS
         base = {"high": 16_000_000, "medium": 9_000_000}.get(p.output.quality, 16_000_000)
         br = int(base * pixels / (1920 * 1080 * 30))
-        if hdr_out:        # HLG 10-bit HEVC on the hardware (h264 has no 10-bit there); the bits an HDR picture needs
-            venc = ["-c:v", "hevc_videotoolbox", "-b:v", str(br), "-tag:v", "hvc1", "-profile:v", "main10"]
+        if hdr_out:        # HLG 10-bit HEVC (h264 has no 10-bit profile on the hardware); the bits an HDR picture needs
+            venc = hw.hevc(br, ten_bit=True)
         elif p.output.codec == "hevc":
-            venc = ["-c:v", "hevc_videotoolbox", "-b:v", str(int(br * 0.6)), "-tag:v", "hvc1", "-profile:v", "main"]
+            venc = hw.hevc(int(br * 0.6))
         else:
-            venc = ["-c:v", "h264_videotoolbox", "-b:v", str(br), "-profile:v", "high", "-tag:v", "avc1"]
+            venc = hw.h264(br, "high") + ["-tag:v", "avc1"]
         aenc = ["-c:a", "aac", "-b:a", "192k"]
 
     if output is not None:
         out = output
     cmd = ["ffmpeg", "-hide_banner", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]
-    if any_hdr and hdr_mode == "vt" and want_v:
-        cmd += ["-init_hw_device", "videotoolbox=vt", "-filter_hw_device", "vt"]
+    if any_hdr and want_v:
+        cmd += hw.hw_device_args(hdr_mode)
     cmd += inputs
     cmd += ["-filter_complex", ";\n".join(filters)]
     if want_v:
@@ -1037,9 +1074,19 @@ def _run_with_hdr_fallback(p: Project, plan: Plan, infos, progress, cancel, buil
     except RenderError as e:
         if "cancelled" in str(e):
             raise
-        if plan.hdr_mode == "vt" and any(i.hdr for i in infos.values()):
+        if any(k in str(e) for k in GPU_DECODE_ERRORS) and "-hwaccel" in plan.cmd and "cuda" in plan.cmd:
+            # the GPU had no room for this run's decoders (other work holds its memory): decode on the CPU
+            _no_gpu_decode.on = True
+            try:
+                plan = build(plan.hdr_mode)
+                plan.warnings.append("the GPU was busy; decoded on the CPU")
+                return _run_with_hdr_fallback(p, plan, infos, progress, cancel, build)
+            finally:
+                _no_gpu_decode.on = False
+        if plan.hdr_mode in ("vt", "zs") and any(i.hdr for i in infos.values()):
+            failed = plan.hdr_mode
             plan = build("sw")
-            plan.warnings.append("VideoToolbox HDR conversion failed; used software path")
+            plan.warnings.append(f"{'VideoToolbox' if failed == 'vt' else 'zscale'} HDR conversion failed; used software path")
             run_plan(plan, progress, cancel)
         else:
             raise
@@ -1202,7 +1249,16 @@ def render_parallel(p: Project, mode: str, infos: dict, hdr_mode: str, progress,
     def shard(i: int, a: float, b: float) -> None:
         out = work / f"v{i:03d}.mp4"
         build = lambda hm: build_plan(p, mode=mode, hdr_mode=hm, infos=infos, window=(a, b), part="video", output=out)
-        plan = _run_with_hdr_fallback(p, build(hdr_mode), infos, report(f"v{i}", b - a), stop, build)
+        # the 8 GB card holds a few NVDEC decoders next to NVENC and the AI models; the other shards decode on
+        # the CPU from the start rather than failing on the GPU and starting over
+        gpu = _gpu_decode_slots.acquire(blocking=False)
+        _no_gpu_decode.on = not gpu
+        try:
+            plan = _run_with_hdr_fallback(p, build(hdr_mode), infos, report(f"v{i}", b - a), stop, build)
+        finally:
+            _no_gpu_decode.on = False
+            if gpu:
+                _gpu_decode_slots.release()
         with lock:
             plans[f"v{i}"] = plan
             warnings.extend(w for w in plan.warnings if w not in warnings)
@@ -1247,7 +1303,7 @@ def render_parallel(p: Project, mode: str, infos: dict, hdr_mode: str, progress,
     return Plan(cmd=cmd, output=out, layout=full, hdr_mode=hdr_mode, warnings=warnings)
 
 
-def render(p: Project, mode: str = "final", progress=None, cancel=None, hdr_mode: str = "vt", status=None,
+def render(p: Project, mode: str = "final", progress=None, cancel=None, hdr_mode: str = hw.DEFAULT_HDR_MODE, status=None,
            workers: int | None = None) -> Plan:
     """Build + run. `status(text)` gets what is going on around the ffmpeg runs (polishing voices ahead of
     it, how many parts are rendering, joining). `workers` ffmpegs run at once (default: every core); 1
@@ -1257,7 +1313,30 @@ def render(p: Project, mode: str = "final", progress=None, cancel=None, hdr_mode
         media.polish_many(voice_jobs(p, infos), cancel=cancel, status=status)
     if status:
         status("")
-    n = render_workers(workers)
+    try:
+        return _render_encode(p, mode, progress, cancel, hdr_mode, status, workers, infos)
+    except RenderError as e:
+        # the GPU refused an encode (all its sessions taken, e.g. by Plex): do the export again on the CPU
+        # rather than stitch shards from two different encoders
+        gpu = ("nvenc", "NVENC", "Could not open encoder", "OpenEncodeSession") + GPU_DECODE_ERRORS
+        if "cancelled" in str(e) or hw.IS_MAC or not any(k in str(e) for k in gpu):
+            raise
+        if status:
+            status("the GPU is busy; rendering on the CPU…")
+        # the GPU refused an encode or a decode (its sessions or memory are taken, e.g. by Plex, Immich's models,
+        # an analysis): do the whole export on the CPU rather than stitch shards from two different encoders
+        _cpu_only.set()
+        try:
+            with hw.software_encoding():
+                plan = _render_encode(p, mode, progress, cancel, hdr_mode, status, workers, infos)
+        finally:
+            _cpu_only.clear()
+        plan.warnings.append("the GPU was busy; rendered on the CPU")
+        return plan
+
+
+def _render_encode(p: Project, mode, progress, cancel, hdr_mode, status, workers, infos) -> Plan:
+    n = hw.max_workers(render_workers(workers))
     if n > 1:
         plan = render_parallel(p, mode, infos, hdr_mode, progress, cancel, n, status=status)
         if plan is not None:

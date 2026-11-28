@@ -47,7 +47,8 @@ def pattern_png(dpi: int = 300, paper: str = "letter") -> bytes:
             if (r + c) % 2 == 0:
                 d.rectangle([round(x0 + c * sq), round(y0 + r * sq), round(x0 + (c + 1) * sq) - 1, round(y0 + (r + 1) * sq) - 1], fill=0)
     try:
-        font = ImageFont.truetype("/System/Library/Fonts/Supplemental/Arial.ttf", int(dpi * 0.11))
+        from .titles import load_font
+        font = load_font("Arial", int(dpi * 0.11), "regular")
     except Exception:
         font = ImageFont.load_default()
     txt = "KrisVideos lens calibration · keep the page flat (tape it to cardboard) · 24 mm squares"

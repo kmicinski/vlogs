@@ -40,6 +40,14 @@ class Config:
     # substring (case-insensitive) or a regex tested against the camera label a take was recorded with
     # (Segment.cam); the first hit applies in the export unless the clip says otherwise (`lens: off` / own k1,k2).
     lenses: list = field(default_factory=list)
+    timezone: str = ""                 # where the clips are shot, for times without one (file names); "" = this machine's
+    clock_offsets: dict = field(default_factory=dict)   # {device: seconds} added to the shot time of that camera's clips
+    # local AI (ai.py; free, on the server's GPU): what's in each clip, and cutting the time nobody is in frame
+    ai_enabled: bool = True            # analyze clips after import (needs `uv sync --extra ai` + scripts/get-ai-models.sh)
+    ai_autocut: bool = True            # cut the stretches with nobody in frame and nothing said, as clips land
+    ai_models_dir: str = "~/.cache/krisvideos/models"
+    ai_language: str = "en"            # Whisper's language ("" = detect per clip)
+    ai_min_gap: float = 3.0            # seconds: shorter empty stretches are left alone
 
     @property
     def vlogs_path(self) -> Path:

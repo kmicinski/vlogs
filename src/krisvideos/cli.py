@@ -27,6 +27,10 @@
     vlog frame PROJECT clip.mp4 --at 0:32 --layout full [--in 0:05 --out 0:20] [--speed 4] [--sound 0.3]   B-roll over the clip there (its sound carries on)
     vlog frame PROJECT clip.mp4 --at 0:32 [--pos br]   the same, in a small frame instead
     vlog image PROJECT pic.jpg --at 0:12 [--for 3] [--size full|large|half|small] [--pos tr]   picture over the video
+    vlog analyze PROJECT [--force]           local AI: people in frame, motion, speech (cached per clip)
+    vlog autocut PROJECT [sN...]             cut the stretches with nobody in frame and nothing said
+    vlog firstpass PROJECT [--minutes 10] [--prompt "more of the cabinet"] [--engine auto|local|claude] [--dry-run] [--all] [--last]
+                                             plan a first cut from the footage (talk at 1×, work as timelapses) and put it on the timeline
     vlog show PROJECT                        print the timeline
     vlog preview PROJECT [--open]            fast half-res render -> out/preview.mp4
     vlog render PROJECT [--open]             full-quality render -> out/<title>.mp4
@@ -667,6 +671,74 @@ def cmd_undo(cfg, a, redo=False):
     print("ok" if ok else "nothing to " + ("redo" if redo else "undo"))
 
 
+def cmd_analyze(cfg, a):
+    """Run the local AI over every clip on the timeline (people, motion, words) and say what it found."""
+    from . import ai
+    p = _project(cfg, a.project)
+    av = ai.available(cfg)
+    if not av["ok"]:
+        raise SystemExit(f"AI unavailable: {av['why']}")
+    srcs = sorted({s.src for s in p.timeline if s.kind == "clip"})
+    for i, rel in enumerate(srcs):
+        t0 = __import__("time").time()
+        res = ai.analyze(p.folder, rel, cfg=cfg, force=a.force)
+        sm = ai.summary(res, cfg.ai_min_gap)
+        print(f"[{i + 1}/{len(srcs)}] {rel}  {fmt_time(sm['duration'])}  people {sm['people']:.0%}  speech {sm['speech']:.0%}"
+              f"  empty {fmt_time(sm['empty_total'])}  {len(ai.scenes(res))} scene(s)  ({__import__('time').time() - t0:.1f}s)")
+
+
+def cmd_autocut(cfg, a):
+    """Cut the stretches with nobody in frame and nothing said out of the clips on the timeline."""
+    from . import ai
+    from .server import HISTORY
+    p = _project(cfg, a.project)
+    before = p.path.read_text()
+    ids = [s.id for s in p.timeline if s.kind == "clip" and (not a.ids or s.id in a.ids)]
+    cfg.ai_autocut = True
+    reports = ai.autocut_new(p, ids, cfg)
+    for r in reports:
+        ai.log_event(p, r)
+        print(f"{r['seg']} {r['src']}: cut {fmt_time(r['removed'])}" + (" (nobody in it: removed)" if r["gone"] else f" -> {', '.join(r['pieces'])}"))
+    waiting = [i for i in ai.pending(p) if i in ids]
+    if waiting:
+        print(f"{len(waiting)} clip(s) not analyzed yet (vlog analyze): they are cut when they are")
+    p.save()
+    if reports:
+        HISTORY.push(p, before)
+    print(f"cut {fmt_time(sum(r['removed'] for r in reports))} in all" if reports else "nothing to cut")
+
+
+def cmd_firstpass(cfg, a):
+    """The first-pass edit (planner.py): the clips on the timeline (plus those the last plan used; every clip in
+    clips/ when the timeline has none, or with --all) are analyzed, planned to about --minutes, printed, and put
+    on the timeline after the intro cards as one undo step (unless --dry-run)."""
+    from . import planner
+    from .server import HISTORY
+    p = _project(cfg, a.project)
+    t0 = __import__("time").time()
+    if a.last:
+        plan = planner.load_plan(p.folder)
+        if not plan:
+            sys.exit("this vlog has no plan yet (run vlog firstpass without --last)")
+    else:
+        srcs = planner.project_sources(p, every=a.all)
+        if not srcs:
+            sys.exit("no clips in this vlog yet")
+        plan = planner.make_plan(p.folder, srcs, a.minutes * 60, prompt=a.prompt or "", engine=a.engine, cfg=cfg,
+                                 progress=lambda s: print(f"  … {s}", flush=True), model=a.model)
+    print(planner.plan_text(plan))
+    print(f"({plan.engine} plan in {__import__('time').time() - t0:.1f}s)")
+    if a.dry_run:
+        print("dry run: the timeline is unchanged (the plan is in cache/plan.json)")
+        return
+    p = Project.load(p.folder)            # the analysis may have taken a while: start from what is on disk now
+    before = p.path.read_text()
+    ids = planner.apply_plan(p, plan)
+    p.save()
+    HISTORY.push(p, before)
+    print(f"put {len(ids)} pieces on the timeline (vlog undo {p.name} takes it back)")
+
+
 def cmd_show(cfg, a):
     p = _project(cfg, a.project)
     layout = render.compute_layout(p)
@@ -766,12 +838,12 @@ def cmd_render(cfg, a, mode):
         print("warning:", w)
     print(f"wrote {plan.output}")
     if a.open:
-        subprocess.run(["open", str(plan.output)])
+        subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", str(plan.output)])
 
 
 def cmd_serve(cfg, a):
     from .server import serve
-    serve(cfg, port=a.port or cfg.port, open_browser=a.open)
+    serve(cfg, port=a.port or cfg.port, open_browser=a.open, host=a.host)
 
 
 def cmd_calibrate(cfg, a):
@@ -851,10 +923,13 @@ def main(argv=None):
     s = sub.add_parser("undo"); s.add_argument("project", nargs="?"); s.set_defaults(fn=cmd_undo)
     s = sub.add_parser("redo"); s.add_argument("project", nargs="?"); s.set_defaults(fn=lambda c, a: cmd_undo(c, a, True))
     s = sub.add_parser("show"); s.add_argument("project", nargs="?"); s.set_defaults(fn=cmd_show)
+    s = sub.add_parser("firstpass", help="plan a first cut from the footage: talk kept, work timelapsed, about --minutes long"); s.add_argument("project", nargs="?"); s.add_argument("--minutes", type=float, default=10.0); s.add_argument("--prompt", help="what to focus on, for the Claude engine (\"more of the cabinet, less driving\")"); s.add_argument("--engine", choices=["auto", "local", "claude"], default="local", help="local (default; auto = local) or claude (this server's Claude subscription, never API billing)"); s.add_argument("--model", help="Claude model (default opus)"); s.add_argument("--all", action="store_true", help="plan from every clip in clips/, not just the timeline's"); s.add_argument("--dry-run", action="store_true", help="print the plan, leave the timeline alone"); s.add_argument("--last", action="store_true", help="put the last plan (cache/plan.json) on the timeline again instead of planning"); s.set_defaults(fn=cmd_firstpass)
+    s = sub.add_parser("analyze", help="local AI: who is in frame, what is said"); s.add_argument("project", nargs="?"); s.add_argument("--force", action="store_true"); s.set_defaults(fn=cmd_analyze)
+    s = sub.add_parser("autocut", help="cut the stretches with nobody in frame"); s.add_argument("project", nargs="?"); s.add_argument("ids", nargs="*"); s.set_defaults(fn=cmd_autocut)
     for name, mode in (("preview", "preview"), ("render", "final")):
         s = sub.add_parser(name); s.add_argument("project", nargs="?"); s.add_argument("--open", action="store_true"); s.add_argument("--dry-run", action="store_true"); s.add_argument("--workers", type=int, default=None, help="ffmpegs at once (default: one per core; 1 = single pass)"); s.add_argument("--hdr", action="store_true", help="HDR export (HLG 10-bit HEVC): iPhone HDR clips keep their look")
         s.set_defaults(fn=lambda cfg, a, m=mode: cmd_render(cfg, a, m))
-    s = sub.add_parser("serve"); s.add_argument("--port", type=int); s.add_argument("--open", action="store_true"); s.set_defaults(fn=cmd_serve)
+    s = sub.add_parser("serve"); s.add_argument("--port", type=int); s.add_argument("--host", default=None, help="address to listen on (default 127.0.0.1; KRISVIDEOS_HOST)"); s.add_argument("--open", action="store_true"); s.set_defaults(fn=cmd_serve)
     s = sub.add_parser("config"); s.add_argument("pairs", nargs="*"); s.set_defaults(fn=cmd_config)
     s = sub.add_parser("calibrate", help="lens correction for a camera from photos of the checkerboard"); s.add_argument("cam", nargs="?", help="camera label (as the recorder shows it)"); s.add_argument("images", nargs="*")
     s.add_argument("--pattern", help="write the printable checkerboard PNG here"); s.add_argument("--paper", default="letter", choices=["letter", "a4"]); s.add_argument("--dry-run", action="store_true"); s.set_defaults(fn=cmd_calibrate)

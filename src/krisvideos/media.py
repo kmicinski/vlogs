@@ -8,6 +8,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import hw
 from .probe import MediaInfo, probe
 from .project import CHANNELS, Project
 
@@ -30,10 +31,7 @@ def thumb_path(p: Project, src_rel: str) -> Path:
 
 
 def _hdr_vf(info: MediaInfo, w: int, h: int) -> list[str]:
-    if info.hdr:
-        return ["hwupload", f"scale_vt=w={w}:h={h}:color_matrix=bt709:color_primaries=bt709:color_transfer=bt709",
-                "hwdownload", "format=p010le"]
-    return []
+    return hw.hdr_chain(hw.DEFAULT_HDR_MODE, w, h) if info.hdr else []
 
 
 def make_thumbnail(p: Project, src_rel: str, t: float | None = None, force: bool = False) -> Path:
@@ -48,7 +46,7 @@ def make_thumbnail(p: Project, src_rel: str, t: float | None = None, force: bool
     vf = ",".join(_hdr_vf(info, fw, fh) + [f"scale={fw}:{fh}", "format=yuv420p"])
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
     if info.hdr:
-        cmd += ["-init_hw_device", "videotoolbox=vt", "-filter_hw_device", "vt"]
+        cmd += hw.hw_device_args(hw.DEFAULT_HDR_MODE)
     cmd += ["-ss", f"{t:.3f}", "-i", str(src), "-frames:v", "1", "-vf", vf, "-q:v", "4", str(dst)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0 and info.hdr:  # software fallback
@@ -80,17 +78,18 @@ def make_proxy(p: Project, src_rel: str, force: bool = False) -> Path:
     tmp = dst.with_suffix(".tmp.mp4")
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
     if info.hdr:
-        cmd += ["-init_hw_device", "videotoolbox=vt", "-filter_hw_device", "vt"]
-    cmd += ["-i", str(src), "-vf", vf, "-c:v", "h264_videotoolbox", "-b:v", "2M", "-profile:v", "main",
+        cmd += hw.hw_device_args(hw.DEFAULT_HDR_MODE)
+    cmd += ["-i", str(src), "-vf", vf, *hw.h264("2M", "main", realtime=True),
             "-pix_fmt", "yuv420p", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
     cmd += (["-c:a", "aac", "-b:a", "96k", "-ac", "2"] if info.has_audio else ["-an"])
     cmd += ["-movflags", "+faststart", str(tmp)]
-    r = subprocess.run(_nice(cmd), capture_output=True, text=True)
+    r = hw.run(_nice(cmd))
     if r.returncode != 0 and info.hdr:
         vf = f"scale={fw}:{fh}:out_transfer=bt709:out_primaries=bt709:out_color_matrix=bt709,fps=30,format=yuv420p"
-        cmd = [c for c in cmd if c not in ("-init_hw_device", "videotoolbox=vt", "-filter_hw_device", "vt")]
+        dev = hw.hw_device_args(hw.DEFAULT_HDR_MODE)
+        cmd = [c for c in cmd if c not in dev]
         cmd[cmd.index("-vf") + 1] = vf
-        r = subprocess.run(_nice(cmd), capture_output=True, text=True)
+        r = hw.run(_nice(cmd))
     if r.returncode != 0:
         raise RuntimeError(r.stderr)
     tmp.rename(dst)
@@ -117,14 +116,30 @@ def import_file(p: Project, src: Path, copy: bool = True) -> str:
     return f"clips/{dst.name}"
 
 
+AFTER_PREPARE: list = []      # callbacks(project, src_rel) once a clip is prepared
+ON_LAND: list = []            # callbacks(project, src_rel) the moment a clip lands, before it is prepared (the
+                              # server queues the AI look here: it needs the file, not the proxy or loudness)
+
+
 def prepare_async(p: Project, src_rel: str) -> None:
     """Kick off thumbnail + (if needed) proxy + loudness in the background, at low CPU priority."""
+    for cb in list(ON_LAND):
+        try:
+            cb(p, src_rel)
+        except Exception as e:  # pragma: no cover
+            print(f"[media] on-land hook failed for {src_rel}: {e}")
+
     def work():
         _bg.low = True
         try:
             prepare(p, src_rel)
         except Exception as e:  # pragma: no cover
             print(f"[media] prepare failed for {src_rel}: {e}")
+        for cb in list(AFTER_PREPARE):
+            try:
+                cb(p, src_rel)
+            except Exception as e:  # pragma: no cover
+                print(f"[media] after-prepare hook failed for {src_rel}: {e}")
     _pool.submit(work)
 
 
@@ -493,14 +508,14 @@ def ingest_recording(p: Project, blob: Path, kind: str, stamp: str, container: s
         dst.unlink(missing_ok=True)
     dst = p.clips_dir / f"REC_{stamp}.mp4"
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *_TOLERANT, *fmt, "-i", str(blob),
-           "-vf", "scale='min(1920,iw)':-2,fps=30,format=yuv420p", "-c:v", "h264_videotoolbox", "-b:v", "12M",
-           "-profile:v", "high", "-color_primaries:v", "bt709", "-color_trc:v", "bt709", "-colorspace:v", "bt709"]
+           "-vf", "scale='min(1920,iw)':-2,fps=30,format=yuv420p", *hw.h264("12M", "high"),
+           "-color_primaries:v", "bt709", "-color_trc:v", "bt709", "-colorspace:v", "bt709"]
     cmd += (["-af", "aresample=48000", "-c:a", "aac", "-b:a", "192k", "-ac", "2"] if has_audio else ["-an"])
     cmd += ["-movflags", "+faststart", "-metadata", f"creation_time={stamp}", str(dst)]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = hw.run(cmd)
     if r.returncode != 0 and has_audio:  # audio track may be unusable in a truncated file; keep the video
         cmd[cmd.index("-af"):cmd.index("-af") + 8] = ["-an"]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = hw.run(cmd)
     if r.returncode != 0 or not dst.exists() or dst.stat().st_size < 1000:
         dst.unlink(missing_ok=True)
         raise RuntimeError(r.stderr[-500:] or "empty output")
@@ -545,7 +560,7 @@ def filmstrip(p: Project, src_rel: str, n: int = 8, start: float = 0.0, end: flo
     if dur / n >= KEYFRAME_STRIP_SPACING:
         # frames far apart: decode keyframes only, in hardware (a 1080p take: ~1 s instead of ~10 s for the
         # whole clip). Cameras put a keyframe every 1–3 s, so the strip is still on the frame it should be.
-        fast = cmd[:1] + ["-hwaccel", "videotoolbox", "-skip_frame", "nokey"] + cmd[1:]
+        fast = cmd[:1] + hw.keyframe_decode_args() + ["-skip_frame", "nokey"] + cmd[1:]
         r = subprocess.run(fast, capture_output=True, text=True)
         if r.returncode != 0 or not out.exists():
             r = subprocess.run(cmd[:1] + ["-skip_frame", "nokey"] + cmd[1:], capture_output=True, text=True)

@@ -2,6 +2,15 @@
 
 Daily-vlog editor. Python + ffmpeg core, FastAPI/vanilla-JS GUI, `vlog` CLI. See README.md.
 
+## The weekly workflow (2026-11-27) and the money rule
+Kris's normal path: **New vlog → This week's footage** → the week picker (clips other vlogs used start unpicked)
+→ **F / ✦ Make first pass** (length, optional "focus on / skip") → download + local analysis + plan + apply +
+preview render in one job → **N** narrate in the booth → Export. Sections below: picker/chrono/ai, First pass
+(planner.py), Narration mode.
+**Never spend money.** No paid API, ever: the Smart planner runs headless `claude` on Kris's claude.ai subscription
+only (`planner.claude_subscription_ok`, `_clean_env` strips API keys / cloud credentials); the default engine is
+Quick (local, free); `engine="auto"` means local. Don't add anything that calls a pay-per-use API.
+
 ## How to help Kris edit a vlog
 The user wants to say things like "cut to a title card 'Lunch' at 0:32" or "mute the second clip
 and speed it up" and have it happen. Do it by editing the project's `project.yaml` directly (the
@@ -304,13 +313,171 @@ untouched (bit-identical through scale at the same size), PQ sources go `zscale`
 (`_hdr_passthrough`), SDR videos get `TO_HLG_YUV` after their scale/pad and PNGs `TO_HLG_RGB` (zscale to BT.2020 HLG
 with `npl=203`: SDR white → 75 % HLG = 203 nits, BT.2408; measured 721/1023), RGBA overlays go through `png_frames`
 (split → alphaextract / colour via zscale → alphamerge, 8-bit: zimg drops alpha and alphamerge is 8-bit only), the
-final `HLG_TAGS` setparams, encoder `hevc_videotoolbox -profile:v main10 -pix_fmt p010le` at the full `br` (16 Mb/s
+final `HLG_TAGS` setparams, encoder `hw.hevc(br, ten_bit=True)` (Main 10 on VideoToolbox / NVENC / libx265) with `-pix_fmt p010le` at the full `br` (16 Mb/s
 at 1080p30) with BT.2020/arib-std-b67 flags. Previews stay SDR. The software SDR fallback `_hdr_chain("sw")` is now
 zscale + `tonemap=hable` (the old swscale options don't exist in this ffmpeg). zscale IS available in this ffmpeg
 (only drawtext is missing). Scratchpad test `test_hdr.py` (tags, frame count, white card / white clip at 721, caption
 drawn, HLG clip PSNR ≥ 38 dB vs source, serial = parallel, SDR still 709). Lens correction is skipped on HDR sources
 in either mode (8-bit filter). When Kris says "the iPhone clips look dull/washed out in the export" → the HDR preset
 (or explain SDR); "make it play everywhere" → an SDR preset.
+
+## Running on sonic (Linux server)
+Since 2026-11-26 the app is hosted on the `sonic` server and Kris uses it from the Mac in a browser window.
+- `hw.py` picks the platform: VideoToolbox on a Mac; on Linux NVENC (RTX 3050) or libx264, HDR via
+  zscale+tonemap (`hdr_mode "zs"`, falls back to `"sw"`); `KRISVIDEOS_ENCODER` forces one. Fonts on Linux come
+  from fontconfig (`titles._fc_match`); a missing family (Avenir Next) falls back to Lato.
+- `server.REMOTE` (Linux, or `KRISVIDEOS_REMOTE=1`): no macOS dialogs/Finder. The GUI's `pickPaths(kind)` uses
+  the browser file chooser and `POST /api/uploads` (saved in `<vlogs>/.uploads/`), clip imports upload straight
+  to `/projects/{name}/upload`, "Show in Finder" becomes Download. Deleted vlogs go to `<vlogs>/.trash/`.
+- Service: `systemctl --user {status,restart} krisvideos` (`~/.config/systemd/user/krisvideos.service`), listens
+  on 172.17.0.1:8765 for Caddy (`/srv/caddy/Caddyfile`). Vlogs: `/mnt/nvme2tb/kmicinski/Vlogs`; config
+  `~/.config/krisvideos/config.yaml`. Needs a modern ffmpeg in `~/.local/opt/ffmpeg/bin` (`scripts/get-ffmpeg.sh`; Ubuntu's 4.4 is too old). Use 8.1: the 9.x builds need NVIDIA driver ≥ 610 for NVENC (sonic: 595), and `hw.encoder()` silently falls back to libx264 when NVENC won't open.
+- After a code change: `systemctl --user restart krisvideos`; the browser just reloads.
+- Kris reaches it at https://videos.kmicinski.com (Caddy + Authelia, 90-day remember-me; LAN clients resolve it to
+  sonic via dnsmasq, so video stays on the LAN). HTTPS is what lets the browser use the Mac's camera/mic.
+- Quick capture: `?record` (`?record=screen|voiceover`) opens today's vlog (created with the intro if missing),
+  seeks to the end and opens the recorder (`quickRecord` in app.js). `scripts/mac-launchers.sh` (run on the Mac)
+  makes `KrisVideos.app` and `Record Vlog.app`, chromeless Chrome windows on those URLs. When Kris wants recording
+  even faster, this is the path to shorten.
+
+## Day picker, shooting order, local AI (added 2026-11-27)
+- `chrono.py`: `shot_at` gives each clip one UTC shot time, trusting in order Immich's fileCreatedAt (kept in
+  `cache/sources.json` by `note_source` when a clip comes from Immich), Apple's `com.apple.quicktime.creationdate`
+  (has its offset), a date+time in the file name (local wall time in config `timezone`, default this machine's zone
+  *by name*), `creation_time` (read as local wall time for GoPro/DJI/Insta360, which write local time labelled UTC),
+  then the file date (`how: file`, shown as "time?"). Config `clock_offsets: {device: seconds}` fixes a camera whose
+  clock is off. `used_index(root, exclude)` = which other vlogs' timelines use a clip (keys `immich:<id>` and
+  `file:<name>:<size>`). `insert_index` / `sort_timeline` keep clips in shooting order; a title card stays with
+  the clip after it, the intro stays first. Every add path (picker, drop, files, Immich library, trimmer queue)
+  inserts in shooting order; recordings still go at the playhead.
+- Picker (`web/picker.js`, `GET /api/projects/{name}/day?date=`, `POST .../day/apply {days: [{date, picked}],
+  remove_unpicked, trim}`, `POST .../sort`, `GET /api/immich/video/{id}` Range proxy for hover scrubbing).
+  Clips used in another vlog start unpicked ("used Nov 24"); clips < 1 s too. Apply = download, add in order,
+  take unpicked ones off the timeline: one undo step. Keys: arrows, Space, Enter (closer look), A / ⇧A, [ ], ⌘⏎,
+  W day/week, F first pass.
+- `ai.py` (optional extra `uv sync --extra ai` — a plain `uv sync` REMOVES torch/whisper/ultralytics; models via
+  `scripts/get-ai-models.sh` into config `ai_models_dir`): per clip `cache/<name>.ai.json` (`VERSION` 2) = samples
+  ~1/s `[t, people, area, conf, luma, sharp, motion]` (YOLO yolo11s fp16 on keyframes), `sig` (per sample, 128
+  base64 chars: 8×8 Y + 4×4 CrCb thumbnail) + Whisper large-v3-turbo words. CTranslate2 needs CUDA 12 cuBLAS/cuDNN
+  from the nvidia-*-cu12 wheels (`_cuda12_libs` preloads them; torch is CUDA 13). `empty_spans` = nobody in frame and
+  nothing said for ≥ `ai_min_gap` (3 s), padded 0.5 s; `keep_ranges`, `summary`, `activity` (5-s footage log rows),
+  `scenes(a, min_len=4)` (coherent stretches split on a view change / drift / people or talking starting or
+  stopping: start, end, people, people_frac, motion, luma, speech, words, said, rep = typical sharp frame time, sig)
+  derive from the raw signals; `similar(sig1, sig2)` 0–1 (≥ 0.7 same place, other rooms ~0.3–0.5), `sig_distance`,
+  `sig_at(a, t)`. Speed: frames decode on NVDEC (`hw.keyframe_decode_args`, redone on the CPU if ffmpeg fails) in a
+  reader thread while YOLO runs batches of 16 and Whisper listens in parallel: 24-min HEVC clip 85–160 s → 9–13 s,
+  a 61-min set of 23 clips in 61 s. Whisper: Silero VAD defaults (shorter silences clipped replies), plus
+  `hallucination_silence_threshold`, dropping loops / unsure / lone "Thank you." segments; words clamped to ≤ 1.5 s.
+- Auto-cut: a clip landing (`media.prepare_async` → `media.ON_LAND`, before thumbnail/proxy) → `ai.analyze_async`
+  (one worker; `ai.GPU` lock held by every `analyze`) → `on_analyzed` (server) →
+  `ai.autocut_ready` cuts segments listed in project.yaml `ai.pending` (set by `autocut_new` when a clip is added
+  before its analysis exists); a clip with nobody in it is removed. Events go to `ai.log` (GUI toast); one undo step.
+  Clips with a pip or overlays are left alone. CLI `vlog analyze PROJ`, `vlog autocut PROJ [sN...]`.
+  Many clips: `ai.analyze_many(folder, srcs, cfg, progress(done, total, src, step), cancel=Event, errors={})` →
+  {src: analysis}; cached ones at once, joins jobs already queued, a bad file goes to `errors` and the rest go on.
+- Week flow ("take the week's footage, make a vlog I only narrate"): a week vlog is named after its first day,
+  `2026-11-21-week` (sorts with the day vlogs; `2026-W48` also works), titled "Week of Nov 21". `openPicker({start,
+  end})` / `openPicker()` on a week vlog / W in the picker = week mode: one grid, a sticky header per day ("Monday,
+  Nov 23 · 19 videos · 43 min", All/None per day), gaps > 1 h as cells in the flow, a 7-day strip in the top bar
+  (click = scroll there), `[ ]` move a week; days are fetched in parallel (`GET /day` each, Immich searches cached
+  60 s). In week mode actions cover the week on screen; in day mode the day plus days whose picks changed
+  (`PK.touched`). Picker state uses uids `"<date>|<key>"` (`PK.flat`, `PK.byU`). F (or "✦ Make first pass") opens
+  the panel: length 3–20 min, "anything to focus on or skip?", Smart (Claude) / Quick (local) (localStorage
+  `kv.fpEngine`, `kv.fpMinutes`, `kv.fpPrompt`) → `POST /api/projects/{name}/firstpass {days: [{date, picked}],
+  minutes, prompt, engine: claude|local|auto}` → a `Job` of kind `firstpass` with `job.stage` (download | analyze |
+  plan | apply) and `job.info` (`stages` [{key, label, lo, hi}], `clips`, `footage`, `current` {name, thumb_url,
+  duration, local}, `done`/`total`, `bytes`/`total_bytes`, `eta`, `step`, at the end `plan` {title, summary,
+  engine, target, total, warnings, pieces} and `render_job`). Stages: `fetch_picked` (the shared downloader, also
+  used by `day/apply`; `Immich.download(progress=, cancel=)`) → `analyze_picked` (`ai.analyze_many` when it exists,
+  else `ai.analyze` per clip on `ai._pool`) → `planner.make_plan` (Claude failing falls back to local with a
+  warning) → `planner.apply_plan` + `commit` (one undo step) → `start_render(name, "preview")`. The progress view
+  (stages, the clip being looked at, a reel, ETA) minimizes to the job bar (Esc; a click on the bar reopens it,
+  `fpReattach` after a reload); when done the picker closes and a result card shows the plan; N narrates
+  (`openNarrate()` if present, else `openRecorder('voiceover')`). New vlog sheet: "This week's footage" / "One
+  day" (`kv.newKind`), also on the welcome screen.
+- Dev sandbox: `KRISVIDEOS_CONFIG_DIR=/mnt/nvme2tb/kmicinski/kv-dev` (own config + vlogs, real Immich, test clips in
+  `raw/`), headless Chromium for UI checks in `kv-dev/pw` (Playwright, `PLAYWRIGHT_BROWSERS_PATH=kv-dev/pw/browsers`).
+
+## First pass (planner.py, added 2026-11-27)
+"Take all my footage and make a vlog I only have to narrate": `vlog firstpass PROJ [--minutes 10] [--prompt "…"]
+[--engine local|claude] [--dry-run] [--all] [--last]`. Clips = the timeline's clips + the ones the last plan
+used (`project_sources`; every video in `clips/` when the timeline has none, or `--all`), whole files; missing analyses
+run first. It prints the plan (output time, clip, in→out, speed, on-screen length, shot time, note), then replaces
+everything after the intro cards with it (one undo step). Voiceovers/pictures/music stay; new segment ids never reuse
+old ones. `--last` re-applies `cache/plan.json` without planning.
+- `make_plan(folder, srcs, target_secs, prompt, engine, cfg, progress, cancel, model)` → `Plan` (`pieces: [Piece]`:
+  kind clip|title, src, in_/out/speed, `note` = the narrator's teleprompter beat, `mute`, `role` talk|work|broll|day,
+  `cand`, `when`); `apply_plan(p, plan, keep_intro)`; `load_plan(folder)`; `plan_text(plan)`.
+- Local engine (deterministic, ~0.1 s for a day): per clip, *talk* = Whisper words grouped into sentences (cut at
+  word edges ± `TALK_PAD`, a dangling fragment after the last full stop / before the first one dropped, ≥ 4 words),
+  kept at 1×; worth most when it stands out from silent work (`chatter` = speech share of ±60 s around it), least when
+  it is part of > 90 s of unbroken talk (`long_talk`: on Nov 24 that was a true-crime podcast playing in the shop);
+  *work* = the rest minus `ai.empty_spans` and dark runs, split only at a real change of view (`ai.scenes` neighbours
+  with `ai.similar` < 0.2 and ≥ 20 s each side; him walking past the lens drops similarity to ~0.25; else luma
+  jumps); *broll* = a short clip with nobody in it (≤ 4 s, gone when squeezed hard). Work is grouped into *activities*
+  (≤ 10 min apart, same day, same steadiness, same place = signatures `ai.similar` ≥ 0.25, else similar light); the
+  activity's total length sets its speed (`SPEED_CURVE`: 20 s → 2×, 5 min → 16×, 1 h → 60×; `snap_speed` to 2, 3,
+  4, 6, 8, 12, 16, 24, 32, 48, 64, 100…), its first/last piece `REVEAL` 1.5× slower; a lone piece > 5 min gets its own
+  start/middle/finish. `fit` bisects one compression factor (0.3–6×, short activities resist via `k`) to hit the
+  target (+3 %), thins talk beyond 40 % of the target (lowest value first), drops the lowest-value pieces only if
+  even 6× is too long, always keeps the best talk. Clips faster than 2.5× are muted. Synthetic checks: scratchpad
+  `test_planner.py` (curve, fit, determinism, 100 clips in 0.3 s, never all talk dropped, day cards, sentences).
+- Claude engine ("Smart"): **never spends money**. It runs only with `engine="claude"` (`auto` = local, the CLI
+  default is local) and only after `claude_subscription_ok()` → (ok, why) — `claude auth status` JSON must say
+  loggedIn, authMethod "claude.ai", apiProvider "firstParty", a subscriptionType — checked right before each run with
+  the same `_clean_env()` the run gets (every ANTHROPIC_*/CLAUDE_* (but CLAUDE_CONFIG_DIR)/AWS_*/GOOGLE_*/Vertex/
+  Bedrock/Azure variable removed, so no API key, gateway or cloud billing can be picked up). Otherwise: the local
+  plan + "Smart needs this server's Claude subscription login (…); used Quick instead". `cache/plan/claude/` gets `footage.md` (per clip: time, candidates with ids, activity table),
+  `sheets/sheetNN.jpg` (labelled keyframes "IMG_7829 1:23 c12", ≈ 4 + 3·√minutes per clip, ≤ 1100 tiles, frames
+  cached in `cache/plan/frames/`), `prompt.md`, `answer.json`. `run_claude` = `claude -p --safe-mode --tools Read
+  --permission-mode dontAsk --permission-prompts none --strict-mcp-config --json-schema …` with CLAUDE*/ANTHROPIC*
+  env (above), 15-min timeout, stream-json progress. `_repair`
+  validates (clip exists, times clamped, overlaps trimmed, shooting order) and re-fits with `fit` when its total is
+  outside 0.9–1.1× the target. Any failure → the local plan with a warning. A day (47 clips, 3 h) took 2:40.
+- When Kris says "make it 8 minutes" → `vlog firstpass PROJ --minutes 8` (re-plans from the same clips; the local
+  engine is instant); "more of the cabinet, less driving" / "skip the errands" → `--prompt "…" --engine claude`;
+  "put the last plan back" → `--last`; "undo the first pass" → `vlog undo PROJ`.
+
+## Narration mode (the voiceover booth, added 2026-11-27)
+- `web/narrate.js` `openNarrate()` (key N, header "● Narrate", Add menu "Narrate the whole vlog…"): a dark full-window
+  booth (`#narr`, CSS block "narration mode" at the end of style.css). The live player's `#playerBox` is moved into
+  it (and back on close); app.js hooks `LIVE = {noVoice, duck, forceLive}`: the booth always plays the live timeline
+  (never the rendered preview, which has the old narration baked in), and while a take records the narration
+  layers are silent (`AUD.sync` skips `kind != clip`) and clip sound is ducked as if narration played; `jobDone` hands a
+  finished render to `nrJobDone` (no `seek(0)` under a take: the first pass starts a preview, then Kris narrates).
+  Teleprompter = the current segment's `note` big (title cards show their text; a clip with no note says so), the
+  next two dimmed, a progress bar per segment with its narrated parts in green; a strip of the whole vlog
+  (timelapses hatched, narration green, the take being recorded red); a take log; L/R peak meter with CLIP LED and
+  hints (clipping, very quiet, one side only, `micQuality` of the mic + "It's fine" → `trustMic`). Mic choice is
+  `kv.mic` (shared with the recorder), count-in `kv.narrCount`.
+- Keys: Space records from the playhead (default start: the first clip after the intro cards unless the playhead
+  was put somewhere) — the recorder starts, and on its `onstart` the timeline plays, so the layer's `at` is where
+  the playhead was; Space again pauses (the take ends, the playhead stays); Space resumes = a new take. ←/→ ↑/↓
+  previous/next segment while paused; R = redo the current segment (the one just finished if the playhead is in the
+  first 0.75 s of the next), also while recording; L listens back to that segment; ⌘Z / ⇧⌘Z undo / redo a take;
+  Esc pauses / cancels / shows the summary / leaves.
+- Takes stream through the crash-safe recorder endpoints: `record/start {kind: voiceover, at, mime, mic, punch:
+  true}` → chunks → `record/{id}/finish` (finishes are chained client-side, so takes never race on project.yaml; the
+  project from a finish is applied after the next pause). **Punch-in**: `punch` in the manifest makes
+  `finalize_recording` call `edits.punch_in(p, at, at + take length, keep=new id)`: every other narration layer
+  (`kind: voice` only — unlinked clip sound is never touched) overlapping the take is trimmed (`out` to the take's
+  start, or `in`/`at` to its end), split around it (`split_voiceover`) or removed (< `MIN_PIECE` left), in the same
+  commit as the new layer = one undo step; the response carries `punched {removed, trimmed, split, seconds}`.
+  A recovered take (Recover bar) punches the same way.
+- Summary (Esc after recording): takes, length, % of clip time narrated, chips for clips not narrated yet (jump
+  there), Render preview / Export, and `narration.py` extras: **fit pictures to voice** (`GET|POST
+  /api/projects/{name}/narration/fit {ids?}`: a timelapse (speed > 1.5) whose narration runs past its end is slowed
+  — never below 1× — so the words end `FIT_MARGIN` before it does; k = (b − a′)/(E − a′) with a′ where the words
+  enter the segment, since `follow_content` keeps them on their frames) and **captions** (`POST .../narration/captions
+  {burn}`: Whisper (`ai._whisper`) on each narration file, words cached in `cache/<file>.words.json`, only the part of
+  a layer that plays, grouped into ≤ 42-char / ≤ 3.5 s cues → `out/<title>.srt` (`GET .../narration/captions.srt`);
+  `burn: true` puts them on the clips as caption overlays, remembered in project.yaml `narration_captions` so a
+  rerun / `DELETE .../narration/captions` replaces only those; a fit re-lays burned captions in the same commit).
+- When Kris says "redo the narration over the table saw part" → in the booth: ← to that segment, R. From the CLI:
+  record elsewhere and `edits.punch_in`, or delete/trim the layers (`vlog set PROJ v3 in=/out=`).
+- Tests (scratchpad `narr/`): `test_punch.py` (inside / straddling / covering, clip sound untouched),
+  `ui_narr.py` (Playwright + `--use-fake-device-for-media-stream`: 5 takes, pause/resume, punch-in, R, undo/redo,
+  fit, burned captions), `check_mix.py` (the fake mic's 400 Hz beeps are in the preview exactly over the layers).
 
 ## Development
 - `uv sync`; run with `.venv/bin/vlog ...`; GUI: `.venv/bin/vlog serve --port 8799`.
