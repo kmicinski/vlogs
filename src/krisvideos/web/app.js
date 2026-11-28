@@ -1561,14 +1561,16 @@ async function addMusic(file, cont = false, extra = {}) {
 const MS = { songs: [], song: null, start: 0, audio: null };
 async function musicSheet() {
   const info = await guard(() => api('GET', `/api/projects/${P.name}/songs`)); if (!info) return;
-  MS.songs = info.songs; MS.start = 0; MS.song = null;
+  MS.songs = info.songs; MS.start = 0; MS.song = null; MS.lib = info.library || []; MS.autoCredit = ''; MS.volSet = false;
   const tgt = musicTarget(), tot = total();
+  // the library: songs kept on the server (config music_dir, library.py); picking one copies it into this vlog
+  const libOpts = MS.lib.length ? `<optgroup label="Your music">${MS.lib.map((sg, i) => `<option value="lib:${i}">${esc(sg.name)}</option>`).join('')}</optgroup>` : '';
   const wheres = [];
   if (markRange()) wheres.push(['range', `the marked range (${fmt(MK.in)} → ${fmt(MK.out)})`]);
   if (tgt && !markRange()) wheres.push(['seg', `${seg() ? 'the selected clip' : 'the clip at the playhead'} (${esc(tgt.label.replace(/^over /, ''))})`]);
   wheres.push(['whole', 'the whole vlog']);
   sheet(`<h2>Music here</h2>
-    ${field('Song', `<div class="inline"><select id="ms_song" style="flex:1">${info.songs.map(sg => `<option value="${esc(sg.file)}">${esc(sg.name)}${sg.used ? ' · in use' : ''}</option>`).join('')}${!info.songs.some(sg => sg.intro) && info.intro_available ? '<option value="intro">the intro song</option>' : ''}<option value="__pick">Choose a file…</option></select><button class="link" id="ms_pick">Choose…</button></div>`)}
+    ${field('Song', `<div class="inline"><select id="ms_song" style="flex:1">${!info.songs.length && !info.intro_available && MS.lib.length ? '<option value="" disabled>Pick a song…</option>' : ''}${info.songs.map(sg => `<option value="${esc(sg.file)}">${esc(sg.name)}${sg.used ? ' · in use' : ''}</option>`).join('')}${!info.songs.some(sg => sg.intro) && info.intro_available ? '<option value="intro">the intro song</option>' : ''}${libOpts}<option value="__pick">Choose a file…</option></select><button class="link" id="ms_pick">Choose…</button></div>`)}
     <div class="field"><label>Where in the song it begins — drag the window, ▶ to listen from there</label>
       <div class="songstrip big" id="ms_strip"><img alt="" draggable="false"><div class="win"></div><span class="t t0">0:00</span><span class="t t1"></span></div>
       <div class="inline" style="margin-top:6px"><button class="playbtn" id="ms_play" title="Listen from the start point"><svg viewBox="0 0 16 16" width="14" height="14"><path id="ms_playIcon" d="M4 2.5v11l9-5.5z" fill="currentColor"/></svg></button><span class="muted">starts at</span><input type="text" id="ms_start" value="0:00.00" style="flex:0 0 84px"><span class="muted" id="ms_len"></span></div>
@@ -1594,17 +1596,23 @@ async function musicSheet() {
     $('#ms_contRow').style.display = prev ? '' : 'none'; if (!prev) $('#ms_cont').checked = false;
     strip.classList.toggle('dim', $('#ms_cont').checked); $('#ms_start').disabled = $('#ms_cont').checked;
   };
-  const choose = sg => { stopAudio(); MS.song = sg; MS.start = 0; $('#ms_cont').checked = (P.stings || []).some(m => m.file === sg.file && m.at != null); paint(); };
-  const pickFile = path => guard(async () => {
+  // a song's remembered credit line / level fill the form, unless Kris typed his own credit
+  const recall = sg => { const c = $('#ms_credit'); if (!c.value.trim() || c.value === MS.autoCredit) { c.value = sg.credit || ''; MS.autoCredit = c.value; } if (!MS.volSet) $('#ms_vol').value = sg.volume || 0.7; };
+  const choose = sg => { stopAudio(); MS.song = sg; MS.start = 0; $('#ms_cont').checked = (P.stings || []).some(m => m.file === sg.file && m.at != null); recall(sg); paint(); };
+  const pickFile = (path, lib) => guard(async () => {
     const r = path ? { paths: [path] } : await pickPaths('music'); if (!r.paths[0]) return;
     const sg = await api('POST', `/api/projects/${P.name}/songs`, { path: r.paths[0] });
-    if (!MS.songs.some(x => x.file === sg.file)) { MS.songs.push(sg); const o = document.createElement('option'); o.value = sg.file; o.textContent = sg.name; $('#ms_song').insertBefore(o, $('#ms_song option[value=__pick]')); }
-    $('#ms_song').value = sg.file; choose(sg);
+    if (lib) { sg.name = lib.name; sg.credit = lib.credit; sg.volume = lib.volume; }
+    const sel = $('#ms_song'), first = sel.querySelector('optgroup') || sel.querySelector('option[value=__pick]');
+    if (!MS.songs.some(x => x.file === sg.file)) { MS.songs.push(sg); const o = document.createElement('option'); o.value = sg.file; o.textContent = sg.name; sel.insertBefore(o, first); }
+    if (lib) { const o = sel.querySelector(`option[value="lib:${MS.lib.indexOf(lib)}"]`); if (o) o.remove(); }
+    sel.value = sg.file; choose(MS.songs.find(x => x.file === sg.file));
   });
-  $('#ms_song').onchange = e => { const v = e.target.value; if (v === '__pick') pickFile(); else if (v === 'intro') pickFile('intro'); else choose(MS.songs.find(x => x.file === v)); };
+  $('#ms_song').onchange = e => { const v = e.target.value; if (v === '__pick') pickFile(); else if (v === 'intro') pickFile('intro'); else if (v.startsWith('lib:')) { const l = MS.lib[+v.slice(4)]; pickFile(l.path, l); } else choose(MS.songs.find(x => x.file === v)); };
   $('#ms_pick').onclick = () => pickFile();
   $('#ms_where').onchange = () => { $('#ms_loop').checked = $('#ms_where').value === 'whole'; paint(); };
   $('#ms_loop').onchange = paint; $('#ms_cont').onchange = paint;
+  $('#ms_vol').oninput = () => { MS.volSet = true; };
   $('#ms_start').onchange = e => { MS.start = clamp(parseTime(e.target.value), 0, MS.song ? MS.song.duration : 0); paint(); };
   dragOn(strip, {
     down: e => { if (!MS.song || $('#ms_cont').checked) return false; const r = strip.getBoundingClientRect(), d = MS.song.duration, x = clamp((e.clientX - r.left) / r.width, 0, 1); const a = MS.start / d, w = clamp(spanLen() / d, 0, 1); return { r, d, x0: x, s0: x >= a && x <= a + w ? MS.start : clamp(x * d - spanLen() / 2, 0, Math.max(0, d - Math.min(spanLen(), d))) }; },
@@ -1628,7 +1636,7 @@ async function musicSheet() {
     await addMusic(file, cont, where === 'whole' ? { ...body, whole: true } : body);
   };
   const first = info.songs.find(sg => !sg.intro) || info.songs[0];
-  if (first) { $('#ms_song').value = first.file; choose(first); } else if (info.intro_available) { $('#ms_song').value = 'intro'; pickFile('intro'); } else { $('#ms_song').value = '__pick'; }
+  if (first) { $('#ms_song').value = first.file; choose(first); } else if (info.intro_available) { $('#ms_song').value = 'intro'; pickFile('intro'); } else { $('#ms_song').value = MS.lib.length ? '' : '__pick'; }
   const obs = new MutationObserver(() => { if (!$('#ms_strip')) { stopAudio(); obs.disconnect(); } }); obs.observe($('#sheetBody'), { childList: true });
 }
 let immichVids = [], picked = new Set();

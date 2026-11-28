@@ -20,6 +20,7 @@ class Config:
     default_orientation: str = "auto"
     default_title_subtitle: str = ""   # e.g. "daily vlog"
     default_music: str = ""            # path to a music file used for new projects
+    music_dir: str = ""                # the song library every vlog can pick from ("" = <vlogs>/.music; library.py)
     default_transition: str = "cut"
     default_title_kicker: str = ""     # small line above the opening card's title, e.g. "Daily Vlogs"
     masthead_image: str = ""           # image shown as a card before the opening title (the show's "masthead")
@@ -52,6 +53,10 @@ class Config:
     @property
     def vlogs_path(self) -> Path:
         return Path(self.vlogs_dir).expanduser()
+
+    @property
+    def music_path(self) -> Path:
+        return Path(self.music_dir).expanduser() if self.music_dir else self.vlogs_path / ".music"
 
     @classmethod
     def load(cls) -> "Config":

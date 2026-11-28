@@ -884,6 +884,20 @@ def cmd_config(cfg, a):
         print(f"{k}: {v}")
 
 
+def cmd_import_mac(cfg, a):
+    """Merge what scripts/mac-push-settings.sh sent from the Mac: settings, masthead, intro song, songs."""
+    from . import library
+    stage = Path(a.dir).expanduser() if a.dir else cfg.vlogs_path / ".from-mac"
+    try:
+        rep = library.import_mac(stage, Config.load() if a.dry_run else cfg, dry=a.dry_run)
+    except FileNotFoundError as e:
+        sys.exit(str(e))
+    print(("would change:" if a.dry_run else "changed:"))
+    print(library.report_text(rep))
+    if not a.dry_run:
+        print(f"songs are in {cfg.music_path}; restart the server to pick the settings up (systemctl --user restart krisvideos)")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="vlog", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -923,6 +937,7 @@ def main(argv=None):
         s.set_defaults(fn=lambda cfg, a, m=mode: cmd_render(cfg, a, m))
     s = sub.add_parser("serve"); s.add_argument("--port", type=int); s.add_argument("--host", default=None, help="address to listen on (default 127.0.0.1; KRISVIDEOS_HOST)"); s.add_argument("--open", action="store_true"); s.set_defaults(fn=cmd_serve)
     s = sub.add_parser("config"); s.add_argument("pairs", nargs="*"); s.set_defaults(fn=cmd_config)
+    s = sub.add_parser("import-mac", help="merge the settings + music scripts/mac-push-settings.sh sent from the Mac"); s.add_argument("dir", nargs="?"); s.add_argument("--dry-run", action="store_true"); s.set_defaults(fn=cmd_import_mac)
     s = sub.add_parser("calibrate", help="lens correction for a camera from photos of the checkerboard"); s.add_argument("cam", nargs="?", help="camera label (as the recorder shows it)"); s.add_argument("images", nargs="*")
     s.add_argument("--pattern", help="write the printable checkerboard PNG here"); s.add_argument("--paper", default="letter", choices=["letter", "a4"]); s.add_argument("--dry-run", action="store_true"); s.set_defaults(fn=cmd_calibrate)
 

@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import ai, calib, chrono, edits, media, render, titles
+from . import ai, calib, chrono, edits, library, media, render, titles
 from .cli import new_project as make_project, masthead_rel, move_project, sting_rel
 from .edits import title_at
 from .config import Config, clean_lenses, lens_for
@@ -94,6 +94,7 @@ class SettingsIn(BaseModel):
     default_orientation: str | None = None
     default_title_subtitle: str | None = None
     default_music: str | None = None
+    music_dir: str | None = None
     default_transition: str | None = None
     default_title_kicker: str | None = None
     masthead_image: str | None = None
@@ -1464,7 +1465,10 @@ def create_app(cfg: Config) -> FastAPI:
         if not src.exists():
             raise HTTPException(400, f"not found: {src}")
         p.ensure_dirs()
-        dst = p.audio_dir / src.name
+        fname = src.name
+        if src.parent.parent == cfg.vlogs_path / ".uploads":
+            fname = re.sub(r"^\d{8}-\d{6}-(\d+-)?", "", fname) or fname     # /api/uploads' "<stamp>-" prefix
+        dst = p.audio_dir / fname
         if not dst.exists():
             shutil.copy2(src, dst)
         return f"audio/{dst.name}"
@@ -1497,13 +1501,27 @@ def create_app(cfg: Config) -> FastAPI:
             if f.suffix.lower() in AUDIO_EXT and not f.name.startswith("VO_"):
                 songs.append(song_json(p, f"audio/{f.name}"))
         songs.sort(key=lambda d: (not d["intro"], d["name"].lower()))
-        return {"songs": songs, "intro_available": bool(cfg.intro_sting and Path(cfg.intro_sting).expanduser().exists())}
+        # the library (library.py): songs kept on the server for every vlog; the ones already here are left out
+        have = {(f.name, f.stat().st_size) for f in p.audio_dir.glob("*")} if p.audio_dir.exists() else set()
+        lib = [s for s in library.songs(cfg) if (s["file"], s["size"]) not in have]
+        meta = library.load_meta(cfg)
+        for s in songs:
+            m = meta.get(Path(s["file"]).name) or {}
+            s["credit"], s["volume"] = m.get("credit") or "", m.get("volume")
+        return {"songs": songs, "library": lib,
+                "intro_available": bool(cfg.intro_sting and Path(cfg.intro_sting).expanduser().exists())}
 
     @app.post("/api/projects/{name}/songs")
     def add_song(name: str, body: dict):
         """Bring a song into the project (copy into audio/): 'intro', an absolute path, or a project-relative one."""
         p = load(name)
-        return song_json(p, music_rel(p, str(body.get("path") or "intro")))
+        path = str(body.get("path") or "intro")
+        rel = music_rel(p, path)
+        src = Path(path).expanduser()
+        if path != "intro" and src.is_absolute() and src.is_file() and src.parent != cfg.music_path:
+            # a song chosen from a file (an upload) joins the library, so the next vlog can just pick it
+            library.add(cfg, src, Path(rel).name)
+        return song_json(p, rel)
 
     @app.post("/api/projects/{name}/stings")
     def add_sting(name: str, body: dict):
@@ -1552,6 +1570,8 @@ def create_app(cfg: Config) -> FastAPI:
                 return project_json(p) | {"new_id": m.id}
         m = p.add_sting(rel, frm, to, **kw)
         commit(p)
+        # the library remembers a song's credit line and level for the next vlog
+        library.remember(cfg, Path(rel).name, credit=kw.get("credit"), volume=kw.get("volume"))
         return project_json(p) | {"new_id": m.id}
 
     @app.post("/api/projects/{name}/stings/{mid}/split")

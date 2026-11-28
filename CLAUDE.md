@@ -308,6 +308,22 @@ Since 2026-11-26 the app is hosted on the `sonic` server and Kris uses it from t
   makes `KrisVideos.app` and `Record Vlog.app`, chromeless Chrome windows on those URLs. When Kris wants recording
   even faster, this is the path to shorten.
 
+## Music library, and settings from the Mac (added 2026-11-28)
+- `library.py`: songs kept on the server for every vlog, in `cfg.music_path` (config `music_dir`, "" = `<vlogs>/.music/`);
+  `library.yaml` there remembers what each was last used with (`credit`, `volume`, `start`). `GET .../songs` returns
+  `library: [{path, file, name, size, credit, volume, start}]` (songs already in the vlog's `audio/` left out) next to
+  `songs` (which carry the remembered `credit`/`volume`); the music sheet lists them under "Your music", picking one
+  `POST .../songs {path}` copies it into the vlog and fills the credit + volume in (`recall`; a credit Kris typed is
+  kept). A song chosen from a file (an upload) joins the library (`library.add`, the `<stamp>-` upload prefix dropped);
+  `POST stings` with a credit / volume → `library.remember`. To add songs by hand: drop files into the folder.
+- From the Mac: `scripts/mac-push-settings.sh` (run on the Mac: `ssh -p 2222 kmicinski@ssh.kmicinski.com 'cat
+  ~/projects/vlogs/scripts/mac-push-settings.sh' | bash`; sonic cannot reach into the Mac) tars config.yaml, the
+  masthead / intro song / default music files, every song in `<vlogs>/*/audio/` (not `VO_*`) and each project.yaml to
+  `<vlogs>/.from-mac/`; `vlog import-mac [DIR] [--dry-run]` (`library.import_mac`) merges: every setting but the
+  machine's own (`library.MACHINE_KEYS`: vlogs dir, Immich, port, AI, workers), the pointed-at files → `<config>/assets/`,
+  songs → the library with their last credit/volume/start (a vlog's `sting.*` copy of the intro song is skipped), then
+  restart the service. Test: scratchpad `mactest/` (fake Mac home, `stat`/`ssh` shims, `ui.py`).
+
 ## Day picker, shooting order, local AI (added 2026-11-27)
 - `chrono.py`: `shot_at` gives each clip one UTC shot time, trusting in order Immich's fileCreatedAt (kept in
   `cache/sources.json` by `note_source` when a clip comes from Immich), Apple's `com.apple.quicktime.creationdate`
