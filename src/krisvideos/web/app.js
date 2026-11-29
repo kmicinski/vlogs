@@ -141,7 +141,25 @@ async function openProject(name) {
 }
 const jobDone = (kind, t) => async () => { if (typeof nrJobDone === 'function' && nrJobDone(kind)) return;   // the narration booth is open: it takes the news without moving the playhead
   await refresh(); if (kind === 'preview') { seek(t, true); toast('Preview ready — the player now shows the real mix'); } else toast('Export complete'); };
+// The playhead stays on the frame it shows when an edit changes how long things run (a clip's speed, a trim, a
+// card's length): its time is re-derived from the clip under it and where in that clip's footage it was. Only when
+// the clips before it are the same ones as before — inserting, removing or moving clips leaves the time alone.
+function playheadAnchor() {
+  if (!P || !P.timeline.length) return null;
+  const L = locate(T); if (!L) return null;
+  const s = L.seg, before = [];
+  for (const x of P.timeline) { if (x === s) break; before.push(x.id); }
+  return { id: s.id, before: before.join(','), off: L.off, src: s.kind === 'clip' ? s.placed.src_in + L.off * (s.speed || 1) : null };
+}
+function anchoredTime(a) {
+  const s = P.timeline.find(x => x.id === a.id); if (!s || !s.placed) return null;
+  const before = []; for (const x of P.timeline) { if (x === s) break; before.push(x.id); }
+  if (before.join(',') !== a.before) return null;
+  const off = a.src != null && s.kind === 'clip' ? (a.src - s.placed.src_in) / (s.speed || 1) : a.off;
+  return s.placed.start + clamp(off, 0, Math.max(0, s.placed.duration - 1 / 30));
+}
 function setProject(p) {
+  const anchor = P && p && P.name === p.name ? playheadAnchor() : null;
   P = p;
   for (const id of [...SELS]) if (!P.timeline.some(s => s.id === id) && !(P.voiceovers || []).some(v => v.id === id)) SELS.delete(id);
   if (sel && !P.timeline.some(s => s.id === sel)) sel = null;
@@ -154,6 +172,8 @@ function setProject(p) {
   aiNotices(ai);
   $('#undoBtn').disabled = !P.can_undo; $('#redoBtn').disabled = !P.can_redo;
   lastYaml = P.yaml;
+  const at = anchor ? anchoredTime(anchor) : null;
+  if (at != null && Math.abs(at - T) > 1e-3) { T = at; if (playing) { clock.t0 = T; clock.wall = performance.now(); } }
   T = clamp(T, 0, total());
   renderTimeline(); renderInspector();
   AUD.projectChanged(); VP.projectChanged();
@@ -614,7 +634,10 @@ function layoutTimeline() {
   for (let i = 1; i < n; i++) cuts.push(clamp((segs[i].placed.start + segs[i - 1].placed.end) / 2, cuts[i - 1], tot));
   cuts.push(tot);
   const weight = i => { const d = Math.max(0.001, cuts[i + 1] - cuts[i]); return TL.log ? Math.log1p(d / LOG_TAU) : d; };
-  const W = Math.max(avail * TL.zoom, n * MIN_BLOCK);
+  // beyond the floors there is always room that goes by length: 150 clips × the floor is already wider than the
+  // window, and without it every block came out the same width (a clip going from 30 s to 11 min did not grow,
+  // and zooming in did nothing until 4×)
+  const W = Math.max(avail * TL.zoom, n * MIN_BLOCK + avail * 0.6 * TL.zoom);
   // widths proportional to weight, with a floor: blocks under it are pinned and the rest share what is left
   const w = new Array(n).fill(0), pinned = new Array(n).fill(false);
   for (let pass = 0; pass <= n; pass++) {

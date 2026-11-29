@@ -13,6 +13,13 @@ from .probe import MediaInfo, probe
 from .project import CHANNELS, Project
 
 PROXY_H = 540
+# Proxies are what the editor scrubs and steps through (a 20x timelapse is shown by seeking, 30 times a second),
+# so they carry a keyframe every PROXY_GOP frames: with NVENC's default (250 frames, 8 s) each of those seeks
+# decoded ~125 frames and fast clips stuttered. A proxy made before PROXY_VERSION (no `<proxy>.json` beside it
+# saying so) keeps being used until `make_proxy` has replaced it.
+PROXY_GOP = 15
+PROXY_BITRATE = "3M"
+PROXY_VERSION = 2
 # Background preparation runs in three lanes so the cheap, visible things never wait behind the slow ones:
 # every clip's thumbnail first (one frame, 0.2 s), then what the editor needs to play it (loudness + proxy,
 # ~5x realtime per clip), and the polished sound for renders last (the denoiser is ~9x realtime, one thread).
@@ -32,6 +39,15 @@ def _nice(cmd: list[str]) -> list[str]:
 
 def proxy_path(p: Project, src_rel: str) -> Path:
     return p.cache_dir / (Path(src_rel).name + ".proxy.mp4")
+
+
+def proxy_current(path: Path) -> bool:
+    """Is this proxy file there, and made the way proxies are made now (PROXY_VERSION)?"""
+    import json
+    try:
+        return path.exists() and json.loads(path.with_name(path.name + ".json").read_text()).get("v") == PROXY_VERSION
+    except (OSError, ValueError):
+        return False
 
 
 def thumb_path(p: Project, src_rel: str) -> Path:
@@ -87,7 +103,7 @@ def make_proxy(p: Project, src_rel: str, force: bool = False) -> Path:
     """H.264 540p proxy that any browser can scrub. Keeps the source's duration/timing."""
     src = p.resolve(src_rel)
     dst = proxy_path(p, src_rel)
-    if dst.exists() and not force:
+    if proxy_current(dst) and not force:
         return dst
     info = probe(src, p.cache_dir)
     fw, fh = _fit_dims(info, 960, PROXY_H) if not info.portrait else _fit_dims(info, PROXY_H, 960)
@@ -96,7 +112,7 @@ def make_proxy(p: Project, src_rel: str, force: bool = False) -> Path:
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
     if info.hdr:
         cmd += hw.hw_device_args(hw.DEFAULT_HDR_MODE)
-    cmd += ["-i", str(src), "-vf", vf, *hw.h264("2M", "main", realtime=True),
+    cmd += ["-i", str(src), "-vf", vf, *hw.h264(PROXY_BITRATE, "main", realtime=True, gop=PROXY_GOP),
             "-pix_fmt", "yuv420p", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
     cmd += (["-c:a", "aac", "-b:a", "96k", "-ac", "2"] if info.has_audio else ["-an"])
     cmd += ["-movflags", "+faststart", str(tmp)]
@@ -109,7 +125,8 @@ def make_proxy(p: Project, src_rel: str, force: bool = False) -> Path:
         r = hw.run(_nice(cmd))
     if r.returncode != 0:
         raise RuntimeError(r.stderr)
-    tmp.rename(dst)
+    tmp.replace(dst)
+    dst.with_name(dst.name + ".json").write_text('{"v": %d}' % PROXY_VERSION)
     return dst
 
 

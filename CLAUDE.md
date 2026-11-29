@@ -117,6 +117,17 @@ server restart strands whatever was waiting: `media.prepare_missing(p)` (called 
 open and on every refresh poll) re-queues each clip once per process (`_seen`; `_inflight` stops double work;
 `land=False` = no ON_LAND / AI hooks again). Before this, the Nov 27 restarts left 54 of 101 clips with no thumbnail
 and 68 with no proxy for good, and the GUI polled "pending" forever.
+Proxies are keyframe-dense since 2026-11-29 (`media.PROXY_GOP` 15 frames, no B-frames, `PROXY_BITRATE` 3M, `hw.h264(...,
+gop=)`): the live player shows a clip faster than 16x by seeking 30 times a second, and with NVENC's default GOP (250
+frames, 8 s) every seek decoded ~125 frames, so 20x timelapses stuttered. `PROXY_VERSION` + a `<proxy>.json` marker:
+an older proxy stays in use until `make_proxy` (via `prepare_missing`) has replaced it; proxy URLs carry `?v=<mtime>`.
+GUI (same day): `setProject` keeps the playhead on its frame when lengths change (`playheadAnchor` / `anchoredTime`:
+same clip, same source time, only when the clips before it are the same ones — a speed change used to leave the time
+alone, so the player jumped to other footage); `layoutTimeline` always leaves `0.6 * avail * zoom` px beyond the
+`MIN_BLOCK` floors (with 150 clips every block used to be pinned to the floor: no lengths visible, zoom dead until 4x).
+Headless check: Playwright's Chromium has no H.264, so the live player shows black there; test logic, not pictures.
+Never kill test servers with `pkill -f` / `pgrep -f` from a compound shell command (it matches the shell itself):
+kill by listening port (`ss -ltnpH 'sport = :8799'`).
 **Run tests and one-off scripts with the service's PATH** (`PATH=$HOME/.local/opt/ffmpeg/bin:$PATH`): the shell's
 `ffmpeg` is Ubuntu's 4.4, which fails on the iPhone's spatial-audio stream (`apac`) and on `anlmdn`, and makes
 different proxies. The service's stdout is not in the journal (no `[media] … failed` lines to grep).

@@ -48,17 +48,21 @@ def _detect() -> str:
     return "x264"
 
 
-def h264(bitrate: int | str, profile: str = "high", realtime: bool = False) -> list[str]:
-    """Arguments for an H.264 video stream at about `bitrate` bits/s."""
+def h264(bitrate: int | str, profile: str = "high", realtime: bool = False, gop: int = 0) -> list[str]:
+    """Arguments for an H.264 video stream at about `bitrate` bits/s. `gop` > 0: a keyframe every `gop` frames
+    and no B-frames, for files that are scrubbed and stepped through (proxies) rather than just played."""
     br = str(bitrate)
     enc = encoder()
     if enc == "videotoolbox":
-        return ["-c:v", "h264_videotoolbox", "-b:v", br, "-profile:v", profile] + (["-realtime", "1"] if realtime else [])
+        g = ["-g", str(gop), "-bf", "0"] if gop else []
+        return ["-c:v", "h264_videotoolbox", "-b:v", br, "-profile:v", profile] + g + (["-realtime", "1"] if realtime else [])
     if enc == "nvenc":
+        g = ["-g", str(gop), "-bf", "0", "-forced-idr", "1", "-no-scenecut", "1"] if gop else []
         return ["-c:v", "h264_nvenc", "-preset", "p2" if realtime else "p5", "-rc", "vbr", "-b:v", br,
-                "-maxrate", _scale(br, 1.5), "-bufsize", _scale(br, 2), "-profile:v", profile]
+                "-maxrate", _scale(br, 1.5), "-bufsize", _scale(br, 2), "-profile:v", profile] + g
+    g = ["-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0", "-bf", "0"] if gop else []
     return ["-c:v", "libx264", "-preset", "veryfast" if realtime else "medium", "-b:v", br,
-            "-maxrate", _scale(br, 1.5), "-bufsize", _scale(br, 2), "-profile:v", profile]
+            "-maxrate", _scale(br, 1.5), "-bufsize", _scale(br, 2), "-profile:v", profile] + g
 
 
 def hevc(bitrate: int | str) -> list[str]:

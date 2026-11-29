@@ -314,6 +314,15 @@ def create_app(cfg: Config) -> FastAPI:
     def media_url(p: Project, rel: str) -> str:
         return f"/media/{p.name}/{rel}"
 
+    def proxy_url(p: Project, name: str) -> str:
+        """The clip's proxy; its address changes when the file is remade, so the browser never plays a stale copy."""
+        f = p.cache_dir / f"{name}.proxy.mp4"
+        try:
+            v = int(f.stat().st_mtime)
+        except OSError:
+            v = 0
+        return media_url(p, f"cache/{name}.proxy.mp4") + f"?v={v}"
+
     def measure_voice_async(p: Project, rel: str, channel: str) -> None:
         """Measure a file's loudness after the voice polish in the background (seconds per minute of
         audio), so the live player's level is right before the first render."""
@@ -334,7 +343,7 @@ def create_app(cfg: Config) -> FastAPI:
         return {"src": pip.src, "offset": pip.offset, "speed": pip.speed, "volume": pip.volume, "box": list(pip.box), "fit": pip.fit, "shape": pip.shape,
                 "hidden": pip.hidden, "cam": pip.cam, "media": info.to_dict() if info else None, "missing": info is None,
                 "lens_effective": (lambda k: {"k1": k[0], "k2": k[1]} if k else None)(render.lens_params(None, pip.cam, cfg.lenses)),
-                "proxy_url": media_url(p, f"cache/{Path(pip.src).name}.proxy.mp4") if st["proxy"] else (media_url(p, pip.src) if media.browser_playable(info) else None),
+                "proxy_url": proxy_url(p, Path(pip.src).name) if st["proxy"] else (media_url(p, pip.src) if media.browser_playable(info) else None),
                 "thumb_url": media_url(p, f"cache/{Path(pip.src).name}.thumb.jpg") if st["thumb"] else None,
                 "src_url": media_url(p, pip.src) if f.exists() else None}
 
@@ -377,7 +386,7 @@ def create_app(cfg: Config) -> FastAPI:
                 d["missing"] = info is None
                 st = media.media_status(p, s.src)
                 # until the 540p proxy exists, a browser-playable source (e.g. a fresh recording) stands in for it
-                d["proxy_url"] = media_url(p, f"cache/{Path(s.src).name}.proxy.mp4") if st["proxy"] else (media_url(p, s.src) if media.browser_playable(info) else None)
+                d["proxy_url"] = proxy_url(p, Path(s.src).name) if st["proxy"] else (media_url(p, s.src) if media.browser_playable(info) else None)
                 d["thumb_url"] = media_url(p, f"cache/{Path(s.src).name}.thumb.jpg") if st["thumb"] else None
                 d["src_url"] = media_url(p, s.src)
                 d["channel"] = s.channel
@@ -428,7 +437,7 @@ def create_app(cfg: Config) -> FastAPI:
             if v.kind == "clip":
                 vd.update({"from": v.from_seg, "from_present": any(s.id == v.from_seg for s in p.timeline)})
                 st = media.media_status(p, v.file)
-                vd["url"] = media_url(p, f"cache/{Path(v.file).name}.proxy.mp4") if st["proxy"] else (media_url(p, v.file) if media.browser_playable(vinfo) else None)
+                vd["url"] = proxy_url(p, Path(v.file).name) if st["proxy"] else (media_url(p, v.file) if media.browser_playable(vinfo) else None)
             vd["one_sided"] = media.one_sided(f, p.cache_dir) if vinfo else None
             vd["channel_effective"] = media.effective_channel(f, p.cache_dir, v.channel, compute=False) if vinfo else "stereo"
             vd["lufs"] = media.cached_loudness(f, p.cache_dir, v.channel) if vinfo else None
@@ -474,7 +483,7 @@ def create_app(cfg: Config) -> FastAPI:
                 "src": rel, "name": f.name, "media": info,
                 "in_timeline": any(s.src == rel or (s.pip is not None and s.pip.src == rel) for s in p.timeline),
                 "thumb_url": media_url(p, f"cache/{f.name}.thumb.jpg") if st["thumb"] else None,
-                "proxy_url": media_url(p, f"cache/{f.name}.proxy.mp4") if st["proxy"] else (media_url(p, rel) if info and media.browser_playable(probe(f, p.cache_dir)) else None),
+                "proxy_url": proxy_url(p, f.name) if st["proxy"] else (media_url(p, rel) if info and media.browser_playable(probe(f, p.cache_dir)) else None),
                 "src_url": media_url(p, rel),
             })
         preview = p.out_dir / "preview.mp4"
@@ -1975,7 +1984,7 @@ def create_app(cfg: Config) -> FastAPI:
                               "rel": rel, "shot": sh.get("utc"), "how": sh.get("how"), "device": sh.get("device", ""),
                               "duration": info.duration, "size": f.stat().st_size,
                               "thumb_url": media_url(p, f"cache/{f.name}.thumb.jpg") if st["thumb"] else None,
-                              "preview_url": media_url(p, f"cache/{f.name}.proxy.mp4") if st["proxy"] else media_url(p, rel),
+                              "preview_url": proxy_url(p, f.name) if st["proxy"] else media_url(p, rel),
                               "used_in": sorted({n for k in chrono.clip_keys(f.name, f.stat().st_size, known.get("immich")) for n in used.get(k, [])})})
         for it in items:
             it["on_timeline"] = bool(it["rel"] and it["rel"] in on_tl)
