@@ -635,7 +635,9 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.get("/api/projects/{name}")
     def get_project(name: str):
-        return project_json(load(name))
+        p = load(name)
+        media.prepare_missing(p)      # clips a restart left without a thumbnail / proxy are picked up again
+        return project_json(p)
 
     @app.post("/api/projects/{name}/rename")
     def rename_project(name: str, body: RenameIn):

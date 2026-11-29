@@ -78,20 +78,43 @@ def _face_index(path: str, preferred: tuple[str, ...]) -> int:
     return 0
 
 
+@lru_cache(maxsize=256)
+def _family_face(path: str, family: str, preferred: tuple[str, ...], default: int) -> int:
+    """In a .ttc, the face of `family` (a collection may hold several families) whose style is first in
+    `preferred`; `default` when none of that family's faces has one of those styles."""
+    want = family.lower().replace(" ", "")
+    faces: list[tuple[int, str]] = []
+    for i in range(0, 40):
+        try:
+            fam, style = ImageFont.truetype(path, 20, index=i).getname()
+        except Exception:
+            break
+        if (fam or "").lower().replace(" ", "") == want:
+            faces.append((i, (style or "").lower()))
+    for w in preferred:
+        for i, style in faces:
+            if style == w:
+                return i
+    return default
+
+
 def load_font(family: str, size: int, weight: str = "bold") -> ImageFont.FreeTypeFont:
-    if not hw.IS_MAC and not Path(family).expanduser().suffix:
-        hit = _fc_match(family, weight) or _fc_match(FALLBACK_FAMILY, weight)
-        if hit:
-            try:
-                return ImageFont.truetype(hit[0], size, index=hit[1])
-            except Exception:
-                pass
-    path = _font_file(family)
     prefs = {
         "bold": ("demi bold", "demibold", "bold", "semibold", "heavy", "medium", "regular"),
         "medium": ("medium", "regular", "demi bold", "bold"),
         "regular": ("regular", "medium", "book"),
     }[weight]
+    if not hw.IS_MAC and not Path(family).expanduser().suffix:
+        hit = _fc_match(family, weight) or _fc_match(FALLBACK_FAMILY, weight)
+        if hit:
+            try:
+                # a collection (the Mac's "Avenir Next.ttc" copied to ~/.local/share/fonts): the same face the
+                # Mac picks (bold = Demi Bold), not fontconfig's idea of the weight
+                idx = _family_face(hit[0], family, prefs, hit[1]) if hit[0].lower().endswith(".ttc") else hit[1]
+                return ImageFont.truetype(hit[0], size, index=idx)
+            except Exception:
+                pass
+    path = _font_file(family)
     idx = _face_index(str(path), prefs) if path.suffix.lower() == ".ttc" else 0
     try:
         return ImageFont.truetype(str(path), size, index=idx)

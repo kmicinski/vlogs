@@ -110,6 +110,16 @@ their pictures. Server: `POST /split` `/cut` `/keep`; `POST /segments` takes `in
 `at_time` (insert at a timeline time, splitting there) and returns `new_id`. Imports take
 `add: false` (Immich jobs report `added`) so the GUI can open the clips in the trimmer instead.
 
+Preparing clips runs in three background lanes (since 2026-11-29) so cheap, visible things never wait behind slow ones:
+`media._thumbs` (every clip's thumbnail first, written atomically), `media._pool` (proxy, then loudness: what the editor
+needs to play the clip), `media._later` (the polished sound for renders, `prepare_polish`). The queue is in memory, so a
+server restart strands whatever was waiting: `media.prepare_missing(p)` (called by `GET /api/projects/{name}`, i.e. on
+open and on every refresh poll) re-queues each clip once per process (`_seen`; `_inflight` stops double work;
+`land=False` = no ON_LAND / AI hooks again). Before this, the Nov 27 restarts left 54 of 101 clips with no thumbnail
+and 68 with no proxy for good, and the GUI polled "pending" forever.
+**Run tests and one-off scripts with the service's PATH** (`PATH=$HOME/.local/opt/ffmpeg/bin:$PATH`): the shell's
+`ffmpeg` is Ubuntu's 4.4, which fails on the iPhone's spatial-audio stream (`apac`) and on `anlmdn`, and makes
+different proxies. The service's stdout is not in the journal (no `[media] … failed` lines to grep).
 Preparing clips (`media.prepare`, run by `prepare_async` at low priority via `_nice`): thumbnail, loudness
 (`_audio_stats` uses `ebur128`, not `loudnorm`'s measuring mode which is 10× slower), the loudness after the
 voice polish measured *without* the denoiser (`voice_chain(..., measure=True)`: loudness-neutral, seconds per

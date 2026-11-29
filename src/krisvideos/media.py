@@ -13,7 +13,15 @@ from .probe import MediaInfo, probe
 from .project import CHANNELS, Project
 
 PROXY_H = 540
-_pool = ThreadPoolExecutor(max_workers=2)
+# Background preparation runs in three lanes so the cheap, visible things never wait behind the slow ones:
+# every clip's thumbnail first (one frame, 0.2 s), then what the editor needs to play it (loudness + proxy,
+# ~5x realtime per clip), and the polished sound for renders last (the denoiser is ~9x realtime, one thread).
+_thumbs = ThreadPoolExecutor(max_workers=4, thread_name_prefix="thumb")
+_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="prepare")
+_later = ThreadPoolExecutor(max_workers=1, thread_name_prefix="polish")
+_prep_lock = __import__("threading").Lock()
+_inflight: set = set()        # (folder, src_rel) being prepared right now
+_seen: set = set()            # (folder, src_rel) queued at least once by this process (prepare_missing)
 _bg = __import__("threading").local()       # set in the pool's workers: run ffmpeg at low priority there
 
 
@@ -47,14 +55,23 @@ def make_thumbnail(p: Project, src_rel: str, t: float | None = None, force: bool
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
     if info.hdr:
         cmd += hw.hw_device_args(hw.DEFAULT_HDR_MODE)
-    cmd += ["-ss", f"{t:.3f}", "-i", str(src), "-frames:v", "1", "-vf", vf, "-q:v", "4", str(dst)]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0 and info.hdr:  # software fallback
-        vf = f"scale={fw}:{fh}:out_transfer=bt709:out_primaries=bt709:out_color_matrix=bt709,format=yuv420p"
-        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{t:.3f}", "-i", str(src),
-                        "-frames:v", "1", "-vf", vf, "-q:v", "4", str(dst)], check=True)
-    elif r.returncode != 0:
-        raise RuntimeError(r.stderr)
+    # written under another name and moved into place: the editor shows the file the moment it exists, and
+    # two lanes of the background queue may make the same thumbnail at once
+    tmp = dst.with_name(f"{dst.stem}.{__import__('threading').get_ident()}.tmp.jpg")
+    cmd += ["-ss", f"{t:.3f}", "-i", str(src), "-frames:v", "1", "-vf", vf, "-q:v", "4", str(tmp)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0 and info.hdr:  # software fallback
+            vf = f"scale={fw}:{fh}:out_transfer=bt709:out_primaries=bt709:out_color_matrix=bt709,format=yuv420p"
+            subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{t:.3f}", "-i", str(src),
+                            "-frames:v", "1", "-vf", vf, "-q:v", "4", str(tmp)], check=True)
+        elif r.returncode != 0:
+            raise RuntimeError(r.stderr)
+        if not tmp.exists() or tmp.stat().st_size == 0:
+            raise RuntimeError(f"no frame at {t:.2f}s in {src.name}")
+        tmp.replace(dst)
+    finally:
+        tmp.unlink(missing_ok=True)
     return dst
 
 
@@ -121,26 +138,84 @@ ON_LAND: list = []            # callbacks(project, src_rel) the moment a clip la
                               # server queues the AI look here: it needs the file, not the proxy or loudness)
 
 
-def prepare_async(p: Project, src_rel: str) -> None:
-    """Kick off thumbnail + (if needed) proxy + loudness in the background, at low CPU priority."""
-    for cb in list(ON_LAND):
+def prepare_async(p: Project, src_rel: str, land: bool = True) -> None:
+    """Kick off thumbnail + (if needed) proxy + loudness in the background, at low CPU priority. A clip
+    already being prepared is not queued twice. `land=False`: not a new clip (prepare_missing), so the
+    ON_LAND hooks (the AI look) are not run again."""
+    if land:
+        for cb in list(ON_LAND):
+            try:
+                cb(p, src_rel)
+            except Exception as e:  # pragma: no cover
+                print(f"[media] on-land hook failed for {src_rel}: {e}")
+    key = (str(p.folder), src_rel)
+    with _prep_lock:
+        _seen.add(key)
+        if key in _inflight:
+            return
+        _inflight.add(key)
+
+    def thumb():
         try:
-            cb(p, src_rel)
-        except Exception as e:  # pragma: no cover
-            print(f"[media] on-land hook failed for {src_rel}: {e}")
+            make_thumbnail(p, src_rel)
+        except Exception as e:
+            print(f"[media] thumbnail failed for {src_rel}: {e}")
 
     def work():
         _bg.low = True
         try:
-            prepare(p, src_rel)
+            prepare(p, src_rel, polish=False)
         except Exception as e:  # pragma: no cover
             print(f"[media] prepare failed for {src_rel}: {e}")
+        finally:
+            with _prep_lock:
+                _inflight.discard(key)
         for cb in list(AFTER_PREPARE):
             try:
                 cb(p, src_rel)
             except Exception as e:  # pragma: no cover
                 print(f"[media] after-prepare hook failed for {src_rel}: {e}")
+        _later.submit(polish)
+
+    def polish():
+        _bg.low = True
+        try:
+            prepare_polish(p, src_rel)
+        except Exception as e:  # pragma: no cover
+            print(f"[media] voice polish failed for {src_rel}: {e}")
+
+    _thumbs.submit(thumb)
     _pool.submit(work)
+
+
+def prepare_missing(p: Project) -> int:
+    """Queue the preparation of every clip in the project this process has not queued yet (the timeline's
+    clips first, in order). The queue lives in memory, so a server restart used to strand whatever was still
+    waiting: those clips never got a thumbnail or a proxy. Called when a project is opened; every step of
+    `prepare` is cached, so an already prepared clip costs a few file checks. Returns how many were queued."""
+    from .probe import is_video
+    rels: list[str] = []
+    for s in p.timeline:
+        for rel in (getattr(s, "src", None), getattr(getattr(s, "pip", None), "src", None)):
+            if rel and rel not in rels:
+                rels.append(rel)
+    if p.clips_dir.exists():
+        for f in sorted(p.clips_dir.iterdir()):
+            if is_video(f) and f"clips/{f.name}" not in rels:
+                rels.append(f"clips/{f.name}")
+    n = 0
+    for rel in rels:
+        with _prep_lock:
+            if (str(p.folder), rel) in _seen:
+                continue
+        try:
+            if not p.resolve(rel).is_file():
+                continue
+        except Exception:
+            continue
+        prepare_async(p, rel, land=False)
+        n += 1
+    return n
 
 
 def needs_proxy(info: MediaInfo | None) -> bool:
@@ -150,20 +225,29 @@ def needs_proxy(info: MediaInfo | None) -> bool:
     return not browser_playable(info)
 
 
-def prepare(p: Project, src_rel: str) -> None:
-    """Everything a clip needs to be edited, cheapest first: thumbnail (one frame), loudness (one audio
-    pass), the loudness after the voice polish (a second audio pass), and a proxy only when the browser
-    cannot play the source itself."""
+def prepare(p: Project, src_rel: str, polish: bool = True) -> None:
+    """Everything a clip needs to be edited, cheapest first: thumbnail (one frame), a proxy when the browser
+    cannot play the source itself (the editor shows nothing of the clip until it has one), loudness (one audio
+    pass), the loudness after the voice polish (a second audio pass), and — unless `polish` is False (the
+    background queue does it in its own lane, `prepare_polish`) — the polished sound for renders."""
     make_thumbnail(p, src_rel)
     src = p.resolve(src_rel)
-    measure_loudness(src, p.cache_dir, "auto")    # + one-sided detection
     info = probe(src, p.cache_dir)
-    if p.audio.polish and info.has_audio:
-        voice_filters(src, p.cache_dir, "auto", p.audio.denoise)   # loudness after the voice polish
     if needs_proxy(info):
         make_proxy(p, src_rel)
+    measure_loudness(src, p.cache_dir, "auto")    # + one-sided detection
     if p.audio.polish and info.has_audio:
-        polished_audio(src, p.cache_dir, "auto", p.audio.denoise)  # the polished sound itself, for renders
+        voice_filters(src, p.cache_dir, "auto", p.audio.denoise)   # loudness after the voice polish
+    if polish:
+        prepare_polish(p, src_rel)
+
+
+def prepare_polish(p: Project, src_rel: str) -> None:
+    """The polished sound itself (cached flac), for renders: the slow part of preparing a clip."""
+    src = p.resolve(src_rel)
+    info = probe(src, p.cache_dir)
+    if p.audio.polish and info.has_audio:
+        polished_audio(src, p.cache_dir, "auto", p.audio.denoise)
 
 
 def media_status(p: Project, src_rel: str) -> dict:
