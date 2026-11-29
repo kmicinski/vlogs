@@ -1550,11 +1550,13 @@ $('#addBtn').onclick = e => popover(e.currentTarget, [
 ]);
 // Music goes over clips as cues anchored to them (the orange lane). The default is to continue the intro
 // song where it last stopped; "Other music here…" opens a sheet to pick a song and where in it to begin.
-// The target is the marked range (I/O: the clips are split there), else the selected clip, else the clip
-// under the playhead.
+// The target is the marked range (I/O: the clips are split there), else the selection (several clips: from the
+// first to the last of them, one cue over them all), else the clip under the playhead.
 const songName = f => /(^|\/)sting\.[a-z0-9]+$/i.test(f || '') ? 'the intro song' : (f || '').split('/').pop().replace(/\.[a-z0-9]+$/i, '').replace(/[_-]+/g, ' ').trim();
 function musicTarget() {
   const r = markRange(); if (r) return { body: { range: r }, label: `over ${fmt(r[0])} → ${fmt(r[1])}`, length: r[1] - r[0] };
+  const many = selSegs().filter(x => x.placed);
+  if (many.length > 1) { const a = many[0], b = many[many.length - 1]; return { body: { from: a.id, to: b.id }, label: `over the ${many.length} selected clips`, length: b.placed.end - a.placed.start, many: many.length }; }
   const s = seg() || (locate(T) || {}).seg;
   if (s && s.placed) return { body: { from: s.id, to: s.id }, label: `over ${s.kind === 'clip' ? s.clip.replace(/^clips\//, '') : (s.title || 'the card')}`, length: s.placed.duration };
   return null;
@@ -1574,7 +1576,7 @@ async function addMusic(file, cont = false, extra = {}) {
     const body = { file, continue: !!cont, ...(extra.whole ? { whole: true } : tgt.body), ...extra };
     if (cont) { body.fade_in = body.fade_in ?? 1.5; body.fade_out = body.fade_out ?? 2; }
     const p = await api('POST', `/api/projects/${P.name}/stings`, body);
-    setProject(p); selSting = p.new_id; sel = null; clearMarks(); renderTimeline(); renderInspector();
+    setProject(p); selSting = p.new_id; sel = null; SELS.clear(); clearMarks(); renderTimeline(); renderInspector();
     const m = (p.stings || []).find(x => x.id === p.new_id); if (m && m.at != null) seek(m.at, true);
     toast(`${songName(m ? m.file : file) === 'the intro song' ? 'The intro song' : 'Music'} ${cont ? 'continues ' : 'added '}${extra.whole ? 'over the whole vlog' : tgt.label}`);
   });
@@ -1590,7 +1592,7 @@ async function musicSheet() {
   const libOpts = MS.lib.length ? `<optgroup label="Your music">${MS.lib.map((sg, i) => `<option value="lib:${i}">${esc(sg.name)}</option>`).join('')}</optgroup>` : '';
   const wheres = [];
   if (markRange()) wheres.push(['range', `the marked range (${fmt(MK.in)} → ${fmt(MK.out)})`]);
-  if (tgt && !markRange()) wheres.push(['seg', `${seg() ? 'the selected clip' : 'the clip at the playhead'} (${esc(tgt.label.replace(/^over /, ''))})`]);
+  if (tgt && !markRange()) wheres.push(['seg', tgt.many ? `the ${tgt.many} selected clips (${fmt(tgt.length)})` : `${seg() ? 'the selected clip' : 'the clip at the playhead'} (${esc(tgt.label.replace(/^over /, ''))})`]);
   wheres.push(['whole', 'the whole vlog']);
   sheet(`<h2>Music here</h2>
     ${field('Song', `<div class="inline"><select id="ms_song" style="flex:1">${!info.songs.length && !info.intro_available && MS.lib.length ? '<option value="" disabled>Pick a song…</option>' : ''}${info.songs.map(sg => `<option value="${esc(sg.file)}">${esc(sg.name)}${sg.used ? ' · in use' : ''}</option>`).join('')}${!info.songs.some(sg => sg.intro) && info.intro_available ? '<option value="intro">the intro song</option>' : ''}${libOpts}<option value="__pick">Choose a file…</option></select><button class="link" id="ms_pick">Choose…</button></div>`)}
