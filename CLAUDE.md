@@ -128,6 +128,16 @@ alone, so the player jumped to other footage); `layoutTimeline` always leaves `0
 Headless check: Playwright's Chromium has no H.264, so the live player shows black there; test logic, not pictures.
 Never kill test servers with `pkill -f` / `pgrep -f` from a compound shell command (it matches the shell itself):
 kill by listening port (`ss -ltnpH 'sport = :8799'`).
+Speed with a big vlog (150 clips, 2026-11-29): the server's `peek(name)` is the project parsed once per version of
+project.yaml, for requests that only look (`/strip`, `/wave`, `/frame`, `/state`) — `load(name)` re-parses (YAML via
+libyaml's `CSafeLoader`) and is for handlers that change things. `GET /api/projects/{name}/state` → `{sig}`
+(`state_sig`: project file, each timeline clip's thumbnail/proxy mtime or failure, AI queue, renders, undo state; the
+project JSON carries the same `sig`); the page's one poll (2 s, not while playing / a sheet / a job) compares it and
+refetches the project only on change — never an unconditional `setProject`. A clip whose preparation failed is in
+`media.FAILED` (segment JSON `prep_failed`) and no longer counts as "Preparing…". Filmstrips of ≤ `SEEK_STRIP_MAX`
+frames seek to each frame (0.1 s for an 11-minute clip). ffmpeg commands that read a clip's sound name the stream
+(`probe().audio_index`, `-map 0:a:N`): an iPhone clip has a second, undecodable spatial-audio stream (`apac`).
+Measured on the real week vlog: load to network idle 16 s → 1.2 s; a cached strip request 28 ms → 1.4 ms.
 **Run tests and one-off scripts with the service's PATH** (`PATH=$HOME/.local/opt/ffmpeg/bin:$PATH`): the shell's
 `ffmpeg` is Ubuntu's 4.4, which fails on the iPhone's spatial-audio stream (`apac`) and on `anlmdn`, and makes
 different proxies. The service's stdout is not in the journal (no `[media] … failed` lines to grep).
