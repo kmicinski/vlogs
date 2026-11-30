@@ -29,6 +29,7 @@ _later = ThreadPoolExecutor(max_workers=1, thread_name_prefix="polish")
 _prep_lock = __import__("threading").Lock()
 _inflight: set = set()        # (folder, src_rel) being prepared right now
 _seen: set = set()            # (folder, src_rel) queued at least once by this process (prepare_missing)
+FAILED: dict = {}             # (folder, src_rel) -> why its preparation failed (the editor stops waiting for it)
 _bg = __import__("threading").local()       # set in the pool's workers: run ffmpeg at low priority there
 
 
@@ -112,7 +113,11 @@ def make_proxy(p: Project, src_rel: str, force: bool = False) -> Path:
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
     if info.hdr:
         cmd += hw.hw_device_args(hw.DEFAULT_HDR_MODE)
-    cmd += ["-i", str(src), "-vf", vf, *hw.h264(PROXY_BITRATE, "main", realtime=True, gop=PROXY_GOP),
+    # the streams are named: left to itself ffmpeg takes the audio stream with the most channels, and on an
+    # iPhone clip that can be the spatial-audio one (`apac`, 4 channels, no decoder) → "Decoding requested, but no
+    # decoder found", no proxy, and the editor waited for it forever
+    cmd += ["-i", str(src), "-map", "0:v:0", *(["-map", f"0:a:{info.audio_index}"] if info.has_audio else []),
+            "-vf", vf, *hw.h264(PROXY_BITRATE, "main", realtime=True, gop=PROXY_GOP),
             "-pix_fmt", "yuv420p", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
     cmd += (["-c:a", "aac", "-b:a", "96k", "-ac", "2"] if info.has_audio else ["-an"])
     cmd += ["-movflags", "+faststart", str(tmp)]
@@ -182,8 +187,10 @@ def prepare_async(p: Project, src_rel: str, land: bool = True) -> None:
         _bg.low = True
         try:
             prepare(p, src_rel, polish=False)
+            FAILED.pop(key, None)
         except Exception as e:  # pragma: no cover
-            print(f"[media] prepare failed for {src_rel}: {e}")
+            FAILED[key] = str(e)[-300:]
+            print(f"[media] prepare failed for {src_rel}: {e}", flush=True)
         finally:
             with _prep_lock:
                 _inflight.discard(key)
@@ -371,7 +378,8 @@ def polished_audio(path: Path, cache_dir: Path | None, channel: str, denoise: fl
     if not build:
         return None
     tmp = out.with_name(out.name + ".part")
-    r = subprocess.run(_nice(["ffmpeg", "-hide_banner", "-y", "-loglevel", "error", "-vn", "-i", str(path), "-af", af,
+    r = subprocess.run(_nice(["ffmpeg", "-hide_banner", "-y", "-loglevel", "error", "-vn", "-i", str(path),
+                              "-map", f"0:a:{probe(path, cache_dir).audio_index}", "-af", af,
                               "-c:a", "flac", "-sample_fmt", "s16", "-compression_level", "3", "-f", "flac", str(tmp)]),
                        capture_output=True, text=True)
     if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
@@ -632,6 +640,7 @@ def ingest_recording(p: Project, blob: Path, kind: str, stamp: str, container: s
 
 # --------------------------------------------------------------------------- filmstrips
 
+SEEK_STRIP_MAX = 16             # filmstrips of up to this many frames are made by seeking to each frame
 KEYFRAME_STRIP_SPACING = 4.0    # seconds between filmstrip frames above which keyframe-only decoding is used
 
 
@@ -643,13 +652,30 @@ def filmstrip(p: Project, src_rel: str, n: int = 8, start: float = 0.0, end: flo
     end = info.duration if end is None else min(end, info.duration)
     start = max(0.0, min(start, end))
     dur = max(0.05, end - start)
-    key = hashlib.sha1(f"v3|{src_rel}|{n}|{start:.2f}|{end:.2f}|{height}|{src.stat().st_mtime}".encode()).hexdigest()[:16]
+    key = hashlib.sha1(f"v4|{src_rel}|{n}|{start:.2f}|{end:.2f}|{height}|{src.stat().st_mtime}".encode()).hexdigest()[:16]
     out = p.cache_dir / "strips" / f"{key}.jpg"
     if out.exists():
         return out
     out.parent.mkdir(parents=True, exist_ok=True)
     fw = int(height * info.width / max(1, info.height)) if info.width and info.height else height
     fw += fw % 2
+    if n <= SEEK_STRIP_MAX:
+        # a few frames (a timeline block shows 1-3): seek straight to each one instead of decoding everything
+        # between them. With a keyframe every half second in the proxy that is ~0.1 s whatever the clip's
+        # length (an 11-minute clip took 1.5 s the old way).
+        last = max(0.0, (info.video_end or info.duration) - 0.2)
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+        for i in range(n):
+            cmd += ["-ss", f"{min(last, start + (i + 0.5) * dur / n):.3f}", "-i", str(src)]
+        fc = ";".join(f"[{i}:v:0]scale={fw}:{height},setsar=1[v{i}]" for i in range(n))
+        fc += (";" + "".join(f"[v{i}]" for i in range(n)) + f"hstack=inputs={n}[o]") if n > 1 else ";[v0]null[o]"
+        tmp = out.with_name(f"{key}.{__import__('threading').get_ident()}.tmp.jpg")
+        r = subprocess.run(cmd + ["-filter_complex", fc, "-map", "[o]", "-frames:v", "1", "-q:v", "5", str(tmp)],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+            tmp.replace(out)
+            return out
+        tmp.unlink(missing_ok=True)
     # pick frame i at start + (i + 0.5) * dur / n. Input seeking resets timestamps to 0 at the seek
     # point, so the thresholds are measured from there, not from the start of the file.
     seek = max(0.0, start - 0.5)
@@ -701,7 +727,8 @@ def waveform(p: Project, src_rel: str, start: float = 0.0, end: float | None = N
         return out
     fc = f"aformat=channel_layouts=mono,showwavespic=s={width}x{height}:colors=#{color}:scale=sqrt:filter=peak"
     r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}",
-                        "-i", str(use), "-vn", "-filter_complex", fc, "-frames:v", "1", str(out)], capture_output=True, text=True)
+                        "-i", str(use), "-vn", "-filter_complex", f"[0:a:{0 if use == pr else info.audio_index}]{fc}",
+                        "-frames:v", "1", str(out)], capture_output=True, text=True)
     if r.returncode != 0 or not out.exists():
         from PIL import Image
         Image.new("RGBA", (width, height), (0, 0, 0, 0)).save(out)

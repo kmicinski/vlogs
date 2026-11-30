@@ -582,7 +582,7 @@ class Project:
     def load(cls, folder: Path) -> "Project":
         folder = Path(folder)
         path = folder / PROJECT_FILE
-        data = yaml.safe_load(path.read_text()) or {}
+        data = yaml.load(path.read_text(), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)) or {}   # libyaml: 5x faster
         return cls.from_dict(data, folder)
 
     @classmethod

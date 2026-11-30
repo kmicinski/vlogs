@@ -179,8 +179,6 @@ function setProject(p) {
   AUD.projectChanged(); VP.projectChanged();
   if (P.final && !P.final.stale) { $('#doneBar').classList.remove('hidden'); $('#doneBar .msg').textContent = `Exported ${P.final.path.split('/').pop()} · ${(P.final.size / 1e6).toFixed(1)} MB`; }
   else $('#doneBar').classList.add('hidden');
-  const pending = P.timeline.filter(s => s.kind === 'clip' && !s.missing && (!s.proxy_url || !s.thumb_url || (s.pip && !s.pip.missing && !s.pip.proxy_url))).length;
-  clearTimeout(setProject._t); if (pending || ai.busy || ai.pending) setProject._t = setTimeout(refresh, pending ? 2000 : 4000);
 }
 // The auto-cut runs in the background as clips are analyzed: say what it took out (once per event)
 const AI_SEEN = {};
@@ -194,7 +192,19 @@ function aiNotices(ai) {
   toast(`Auto-cut ${fmt(secs, 0)} with nobody in frame${gone ? ` (${gone} clip${gone > 1 ? 's' : ''} had nobody at all)` : ''} from ${names.length > 2 ? names.length + ' clips' : names.join(', ')} · ⌘Z undoes`);
 }
 async function refresh() { if (P) setProject(await api('GET', `/api/projects/${P.name}`)); }
-setInterval(async () => { if (!P || job || sheetOpen() || playing) return; try { const p = await api('GET', `/api/projects/${P.name}`); if (p.yaml !== lastYaml) setProject(p); } catch { } }, 3000);
+// The one background poll: a tiny signature of everything the editor draws (the project file, each clip's
+// thumbnail / proxy, the AI's queue, renders). The whole project is fetched and redrawn only when it changed,
+// and never under a playing timeline. (It used to be refetched and fully redrawn every 2 s for as long as
+// any clip was "preparing" — forever, if one clip's proxy could not be made — also during playback.)
+let pollBusy = false;
+setInterval(async () => {
+  if (!P || job || sheetOpen() || playing || pollBusy || document.hidden) return;
+  pollBusy = true;
+  try {
+    const name = P.name, st = await api('GET', `/api/projects/${name}/state`);
+    if (P && P.name === name && st.sig !== P.sig) { const p = await api('GET', `/api/projects/${name}`); if (P && P.name === name && !playing && !sheetOpen()) setProject(p); }
+  } catch { } finally { pollBusy = false; }
+}, 2000);
 const seg = () => P && P.timeline.find(s => s.id === sel);
 const total = () => (P && P.layout) ? P.layout.total : 0;
 function locate(t) {
@@ -490,7 +500,7 @@ const VP = (() => {
   function projectChanged() {
     const r = useRendered();
     if (r !== rendered) { rendered = r; owner.clear(); }
-    const pending = P.timeline.filter(s => s.kind === 'clip' && !s.missing && !s.proxy_url).length;
+    const pending = P.timeline.filter(s => s.kind === 'clip' && !s.missing && !s.proxy_url && !s.prep_failed).length;
     $('#modeChip').textContent = !P.timeline.length ? '' : rendered ? 'Rendered preview' : pending ? `Preparing ${pending} clip${pending > 1 ? 's' : ''}…` : 'Live';
     $('#stageEmpty').classList.toggle('hidden', !!P.timeline.length);
     $('#stageEmpty').innerHTML = 'Nothing here yet.<br><small>Use <b>+ Add</b>, or press <b>R</b> to record.</small>';

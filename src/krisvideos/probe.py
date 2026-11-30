@@ -29,6 +29,8 @@ class MediaInfo:
     mtime: float
     created: str = ""     # creation_time tag if present
     video_end: float = 0.0   # where the picture stops (the sound of a browser take runs a little longer); 0 = unknown
+    audio_index: int = 0     # which audio stream to use (`0:a:N`): the first one ffmpeg can decode (an iPhone clip
+                             # also carries a spatial-audio stream, `apac`, that it cannot)
 
     @property
     def portrait(self) -> bool:
@@ -76,7 +78,8 @@ def probe(path: Path, cache_dir: Path | None = None) -> MediaInfo:
     raw = _run_ffprobe(path)
     v = next((s for s in raw.get("streams", []) if s.get("codec_type") == "video"
               and s.get("disposition", {}).get("attached_pic", 0) == 0), None)
-    a = next((s for s in raw.get("streams", []) if s.get("codec_type") == "audio"), None)
+    auds = [s for s in raw.get("streams", []) if s.get("codec_type") == "audio"]
+    a = next((s for s in auds if (s.get("codec_name") or "unknown") not in ("unknown", "none")), None)
     fmt = raw.get("format", {})
     duration = float(fmt.get("duration") or (v or {}).get("duration") or (a or {}).get("duration") or 0)
     width = height = 0
@@ -103,6 +106,7 @@ def probe(path: Path, cache_dir: Path | None = None) -> MediaInfo:
         path=str(path), duration=duration, width=width, height=height, fps=fps,
         has_audio=a is not None, has_video=v is not None, rotation=rotation, hdr=hdr,
         color_transfer=transfer, codec=codec, size=st.st_size, mtime=st.st_mtime, created=created, video_end=video_end,
+        audio_index=auds.index(a) if a is not None else 0,
     )
     if cache_file is not None:
         cache_file.write_text(json.dumps(asdict(info)))

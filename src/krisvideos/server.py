@@ -291,13 +291,57 @@ def create_app(cfg: Config) -> FastAPI:
         p.extra["__before"] = p.path.read_text()
         return p
 
+    _peeked: dict[str, tuple] = {}
+
+    def peek(name: str) -> Project:
+        """The project for *looking* only (filmstrips, waveforms, stills, the state poll: ~270 requests when a vlog
+        opens): parsed once per version of project.yaml instead of once per request. Never change or commit it."""
+        d = project_dir(name)
+        st = (d / "project.yaml").stat()
+        key = (st.st_mtime_ns, st.st_size)
+        hit = _peeked.get(str(d))
+        if hit and hit[0] == key:
+            return hit[1]
+        p = Project.load(d)
+        _peeked[str(d)] = (key, p)
+        return p
+
+    def state_sig(p: Project) -> str:
+        """Changes whenever the editor would draw something different: the project file, a clip's thumbnail or
+        proxy arriving (or failing), the AI's queue, a finished render. The page polls this (a millisecond)
+        and fetches the whole project only when it changed."""
+        import hashlib
+        st = p.path.stat()
+        parts: list = [st.st_mtime_ns, st.st_size]
+        seen = set()
+        for s in p.timeline:
+            for rel in (s.src if s.kind == "clip" else None, s.pip.src if getattr(s, "pip", None) else None):
+                if rel and rel not in seen:
+                    seen.add(rel)
+                    for f in (media.thumb_path(p, rel), media.proxy_path(p, rel)):
+                        try:
+                            parts.append(f.stat().st_mtime_ns)
+                        except OSError:
+                            parts.append(0)
+                    parts.append((str(p.folder), rel) in media.FAILED)
+        a = ai_json(p)
+        parts += [a["pending"], a["busy"], len(a["log"]), a["log"][-1].get("t") if a["log"] else 0]
+        for f in (p.out_dir / "preview.mp4", p.out_dir / p.output_filename()):
+            try:
+                parts.append(f.stat().st_mtime_ns)
+            except OSError:
+                parts.append(0)
+        h = HISTORY.get(p)
+        parts += [bool(h["undo"]), bool(h["redo"])]
+        return hashlib.sha1(repr(parts).encode()).hexdigest()[:16]
+
     def commit(p: Project) -> None:
         """Save the project, recording the previous text for undo. Pictures over the video and
         voiceovers follow the frames they were placed over when the clips under them change."""
         before = p.extra.pop("__before", None)
         if before is not None and (p.images or p.voiceovers):
             try:
-                edits.follow_content(Project.from_dict(yaml.safe_load(before) or {}, p.folder), p)
+                edits.follow_content(Project.from_dict(yaml.load(before, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)) or {}, p.folder), p)
             except Exception as e:  # never block an edit on this
                 print(f"[follow_content] {e}")
         p.save()
@@ -388,6 +432,7 @@ def create_app(cfg: Config) -> FastAPI:
                 # until the 540p proxy exists, a browser-playable source (e.g. a fresh recording) stands in for it
                 d["proxy_url"] = proxy_url(p, Path(s.src).name) if st["proxy"] else (media_url(p, s.src) if media.browser_playable(info) else None)
                 d["thumb_url"] = media_url(p, f"cache/{Path(s.src).name}.thumb.jpg") if st["thumb"] else None
+                d["prep_failed"] = media.FAILED.get((str(p.folder), s.src))   # why it has no proxy (the editor stops waiting)
                 d["src_url"] = media_url(p, s.src)
                 d["channel"] = s.channel
                 d["one_sided"] = media.one_sided(f, p.cache_dir) if info else None
@@ -503,6 +548,7 @@ def create_app(cfg: Config) -> FastAPI:
             "can_undo": bool(h["undo"]), "can_redo": bool(h["redo"]),
             "target_lufs": p.audio.target_lufs, "match_levels": p.audio.match_levels,
             "ai": ai_json(p),
+            "sig": state_sig(p),
         }
 
     def ai_json(p: Project) -> dict:
@@ -538,7 +584,7 @@ def create_app(cfg: Config) -> FastAPI:
     @app.get("/api/projects/{name}/strip")
     def filmstrip(name: str, src: str, n: int = 8, start: float = 0.0, end: float | None = None, h: int = 72):
         """A horizontal strip of n frames from src between start and end (source seconds)."""
-        p = load(name)
+        p = peek(name)
         f = media.filmstrip(p, src, n=max(1, min(n, 60)), start=start, end=end, height=h)
         return FileResponse(f, headers={"Cache-Control": "max-age=3600"})
 
@@ -552,7 +598,7 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.get("/api/projects/{name}/wave")
     def wave(name: str, src: str, start: float = 0.0, end: float | None = None, w: int = 800, h: int = 40, color: str = "ffffff"):
-        p = load(name)
+        p = peek(name)
         if src == "music":
             if not p.music.file:
                 raise HTTPException(404, "no music")
@@ -647,6 +693,10 @@ def create_app(cfg: Config) -> FastAPI:
         p = load(name)
         media.prepare_missing(p)      # clips a restart left without a thumbnail / proxy are picked up again
         return project_json(p)
+
+    @app.get("/api/projects/{name}/state")
+    def get_state(name: str):
+        return {"sig": state_sig(peek(name))}
 
     @app.post("/api/projects/{name}/rename")
     def rename_project(name: str, body: RenameIn):
@@ -1826,7 +1876,7 @@ def create_app(cfg: Config) -> FastAPI:
     def frame(name: str, src: str, t: float = 0.0, k1: float = 0.0, k2: float = 0.0, w: int = 480):
         """One JPEG frame of a clip at source time `t`, run through `lenscorrection=k1:k2` (none when both are 0),
         `w` pixels wide. Cached per parameter set in cache/, so dragging a slider back and forth stays fast."""
-        p = load(name)
+        p = peek(name)
         f = p.resolve(src)
         try:
             f.resolve().relative_to(p.folder.resolve())
