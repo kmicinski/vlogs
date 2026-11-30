@@ -5,8 +5,8 @@ Daily-vlog editor. Python + ffmpeg core, FastAPI/vanilla-JS GUI, `vlog` CLI. See
 ## The weekly workflow (2026-11-27) and the money rule
 Kris's normal path: **New vlog → This week's footage** → the week picker (clips other vlogs used start unpicked)
 → **F / ✦ Make first pass** (length, optional "focus on / skip") → download + local analysis + plan + apply +
-preview render in one job → **N** narrate in the booth → Export. Sections below: picker/chrono/ai, First pass
-(planner.py), Narration mode.
+preview render in one job → **N** record the voiceover (the strip under the player) → Export. Sections below:
+picker/chrono/ai, First pass (planner.py), Voiceover.
 **Never spend money.** No paid API, ever: the Smart planner runs headless `claude` on Kris's claude.ai subscription
 only (`planner.claude_subscription_ok`, `_clean_env` strips API keys / cloud credentials); the default engine is
 Quick (local, free); `engine="auto"` means local. Don't add anything that calls a pay-per-use API.
@@ -59,9 +59,9 @@ Projects live in `~/Vlogs/<name>/` (configurable: `vlog config`). Times in the Y
 `in`/`out` accept `12.5` or `0:12.5`. Segment ids (`s3`) are stable; the GUI shows them in `vlog show`.
 
 Markers are `segment.markers` (source-clip seconds, so trims/splits keep them on their moment):
-Space during a recording posts them to `record/{id}/marker` (kept in the recording manifest, so
-recovered takes keep them); `finalize_recording` puts them on the new clip, or for narration on
-the clips that were playing. `vlog show` prints them in timeline time (`markers@1:02.1,…`): when
+Space during a camera / screen recording (M during a voice take) posts them to `record/{id}/marker` (kept in
+the recording manifest, so recovered takes keep them); `finalize_recording` puts them on the new clip, or for
+narration on the clips that were playing. `vlog show` prints them in timeline time (`markers@1:02.1,…`): when
 Kris says "add these pictures at my markers", place `images` entries at those times.
 
 Pictures over the video are `project.images` (`ImageLayer`: `at`/`for` in timeline time, `box`
@@ -334,8 +334,8 @@ Since 2026-11-26 the app is hosted on the `sonic` server and Kris uses it from t
 - After a code change: `systemctl --user restart krisvideos`; the browser just reloads.
 - Kris reaches it at https://videos.kmicinski.com (Caddy + Authelia, 90-day remember-me; LAN clients resolve it to
   sonic via dnsmasq, so video stays on the LAN). HTTPS is what lets the browser use the Mac's camera/mic.
-- Quick capture: `?record` (`?record=screen|voiceover`) opens today's vlog (created with the intro if missing),
-  seeks to the end and opens the recorder (`quickRecord` in app.js). `scripts/mac-launchers.sh` (run on the Mac)
+- Quick capture: `?record` (`?record=screen`) opens today's vlog (created with the intro if missing),
+  seeks to the end and opens the recorder (`quickRecord` in app.js); `?record=voiceover` opens the voice strip instead. `scripts/mac-launchers.sh` (run on the Mac)
   makes `KrisVideos.app` and `Record Vlog.app`, chromeless Chrome windows on those URLs. When Kris wants recording
   even faster, this is the path to shorten.
 
@@ -408,7 +408,7 @@ Since 2026-11-26 the app is hosted on the `sonic` server and Kris uses it from t
   warning) → `planner.apply_plan` + `commit` (one undo step) → `start_render(name, "preview")`. The progress view
   (stages, the clip being looked at, a reel, ETA) minimizes to the job bar (Esc; a click on the bar reopens it,
   `fpReattach` after a reload); when done the picker closes and a result card shows the plan; N narrates
-  (`openNarrate()` if present, else `openRecorder('voiceover')`). New vlog sheet: "This week's footage" / "One
+  (`openNarrate()`, the voice strip). New vlog sheet: "This week's footage" / "One
   day" (`kv.newKind`), also on the welcome screen.
 - Dev sandbox: `KRISVIDEOS_CONFIG_DIR=/mnt/nvme2tb/kmicinski/kv-dev` (own config + vlogs, real Immich, test clips in
   `raw/`), headless Chromium for UI checks in `kv-dev/pw` (Playwright, `PLAYWRIGHT_BROWSERS_PATH=kv-dev/pw/browsers`).
@@ -453,46 +453,71 @@ old ones. `--last` re-applies `cache/plan.json` without planning.
   engine is instant); "more of the cabinet, less driving" / "skip the errands" → `--prompt "…" --engine claude`;
   "put the last plan back" → `--last`; "undo the first pass" → `vlog undo PROJ`.
 
-## Narration mode (the voiceover booth, added 2026-11-27)
-- `web/narrate.js` `openNarrate()` (key N, header "● Narrate", Add menu "Narrate the whole vlog…"): a dark full-window
-  booth (`#narr`, CSS block "narration mode" at the end of style.css). The live player's `#playerBox` is moved into
-  it (and back on close); app.js hooks `LIVE = {noVoice, duck, forceLive}`: the booth always plays the live timeline
-  (never the rendered preview, which has the old narration baked in), and while a take records the narration
-  layers are silent (`AUD.sync` skips `kind != clip`) and clip sound is ducked as if narration played; `jobDone` hands a
-  finished render to `nrJobDone` (no `seek(0)` under a take: the first pass starts a preview, then Kris narrates).
-  Teleprompter = the current segment's `note` big (title cards show their text; a clip with no note says so), the
-  next two dimmed, a progress bar per segment with its narrated parts in green; a strip of the whole vlog
-  (timelapses hatched, narration green, the take being recorded red); a take log; L/R peak meter with CLIP LED and
-  hints (clipping, very quiet, one side only, `micQuality` of the mic + "It's fine" → `trustMic`). Mic choice is
-  `kv.mic` (shared with the recorder), count-in `kv.narrCount`.
-- Keys: Space records from the playhead (default start: the first clip after the intro cards unless the playhead
-  was put somewhere) — the recorder starts, and on its `onstart` the timeline plays, so the layer's `at` is where
-  the playhead was; Space again pauses (the take ends, the playhead stays); Space resumes = a new take. ←/→ ↑/↓
-  previous/next segment while paused; R = redo the current segment (the one just finished if the playhead is in the
-  first 0.75 s of the next), also while recording; L listens back to that segment; ⌘Z / ⇧⌘Z undo / redo a take;
-  Esc pauses / cancels / shows the summary / leaves.
+## Voiceover: the voice recorder strip (2026-11-29; replaces the full-window booth of 2026-11-27 and the recorder's Voiceover tab)
+- **One way to record voice**, inside the editor: `web/narrate.js` `openNarrate()` docks a dark strip (`#voBar`, in
+  `index.html` between the player and the timeline; CSS block "the voice recorder" in style.css). Every entry point
+  is that strip: key N, header "● Voiceover" (toggles), Add ▸ "Record voiceover…", `?record=voiceover`, the first
+  pass's "Start narrating", `openRecorder('voiceover')` (redirects). The recorder sheet (`openRecorder`, R, "⏺ Camera")
+  is camera + screen only and closes the strip. Kris hated the booth because it locked him in ("the narration view
+  sucks, it locks me in"): never build a mode that hides the timeline again. The strip is non-modal — clicks,
+  marks, selection, Space = play, ⌘Z, every edit work while it is open; Esc / ✕ / the header button close it at once
+  (no summary screen; a take in progress is ended and kept, it saves in the background).
+- **Where a take goes** (`nrTargets` / `nrTarget`, shown as chips in the strip, the one in force lit; a dashed red
+  band `#voSpan` on the timeline): the marked part (I / O) > the selection (clips: first to last; or selected
+  narration blocks on VO = re-record exactly that piece) > from the playhead (open-ended). Clicking a chip overrides
+  until the marks / selection change; playhead-vs-selection sticks as a habit (`kv.narrTarget` sel | head). A take
+  over a stretch starts at its start (not the playhead) and stops by itself at its end: the mic runs `NR_TAIL`
+  0.25 s on and the server cuts the layer at `until` (`record/start {until}` → `vo.src_out`), so it covers the
+  stretch to the millisecond. Opening with the playhead at 0 or at the end moves it to the first clip.
+- **Keys with the strip open**: N records (or the red button; count-in 3-2-1 over the picture unless switched off,
+  `kv.narrCount`); while a take is counted in / recorded the keyboard and the timeline belong to it (`body.vo-rec`:
+  header, toolbar, timeline, inspector take no clicks): Space / N / Esc / Enter end it (kept; the playhead stays
+  where the words stopped, so N again carries on = a new take), ⇧N starts it over (thrown away, session deleted), M
+  drops a marker on the clip playing. Idle: ⇧N / "↺ Redo" redoes the last take (same stretch; `record/start
+  {replaces: <its file>}` → `edits.drop_take` removes every piece of the old take in the same commit, one undo
+  step brings it back), L / "▶ Listen" plays it back, ⌘Z / ⇧⌘Z are the editor's (a take = one step; `#voLast`
+  shows "undone"). Everything else is the editor's own key.
+- Player hooks in app.js, `LIVE = {noVoice, duck, forceLive}`: while the strip is open the player is always the
+  live timeline (never the rendered preview, which has the old narration baked in); while a take records the
+  narration layers are silent (`AUD.sync` skips `kind != clip`) and clip sound is ducked as if narration played.
+  The recorder starts, and on its `onstart` the timeline plays, so the layer's `at` is where the take started.
+  `jobDone` hands a finished render to `nrJobDone` (no seek under a take). A project that arrives mid-take is
+  applied when the take ends (`NR.pendingP`). Opening another vlog closes the strip (`nrTick`).
+- In the strip: state + what will happen ("from 0:32.1, stops by itself after 0:08.9 · replaces 0:04.2 of
+  narration"), L/R meter with peak hold + CLIP, mic select (`kv.mic`, shared with the camera recorder), Redo, Listen,
+  ⋯, ✕; second row: the note of the clip under the playhead (the teleprompter, small; `kv.narrNote`), mic hints
+  (clipping, very quiet, one side only, `micQuality` + "It's fine" → `trustMic`), the last take (click = go there).
+  **⋯** (`nrMore`): count-in on/off, note on/off, "Go to the next clip without narration" (`nrSilent`), "Slow the
+  timelapse(s) that end before your words do" (fit pictures to voice), "Captions file (.srt)", "Put captions on
+  the video" / "Take the captions off the video".
 - Takes stream through the crash-safe recorder endpoints: `record/start {kind: voiceover, at, mime, mic, punch:
-  true}` → chunks → `record/{id}/finish` (finishes are chained client-side, so takes never race on project.yaml; the
-  project from a finish is applied after the next pause). **Punch-in**: `punch` in the manifest makes
-  `finalize_recording` call `edits.punch_in(p, at, at + take length, keep=new id)`: every other narration layer
-  (`kind: voice` only — unlinked clip sound is never touched) overlapping the take is trimmed (`out` to the take's
-  start, or `in`/`at` to its end), split around it (`split_voiceover`) or removed (< `MIN_PIECE` left), in the same
-  commit as the new layer = one undo step; the response carries `punched {removed, trimmed, split, seconds}`.
-  A recovered take (Recover bar) punches the same way.
-- Summary (Esc after recording): takes, length, % of clip time narrated, chips for clips not narrated yet (jump
-  there), Render preview / Export, and `narration.py` extras: **fit pictures to voice** (`GET|POST
-  /api/projects/{name}/narration/fit {ids?}`: a timelapse (speed > 1.5) whose narration runs past its end is slowed
-  — never below 1× — so the words end `FIT_MARGIN` before it does; k = (b − a′)/(E − a′) with a′ where the words
-  enter the segment, since `follow_content` keeps them on their frames) and **captions** (`POST .../narration/captions
-  {burn}`: Whisper (`ai._whisper`) on each narration file, words cached in `cache/<file>.words.json`, only the part of
-  a layer that plays, grouped into ≤ 42-char / ≤ 3.5 s cues → `out/<title>.srt` (`GET .../narration/captions.srt`);
-  `burn: true` puts them on the clips as caption overlays, remembered in project.yaml `narration_captions` so a
-  rerun / `DELETE .../narration/captions` replaces only those; a fit re-lays burned captions in the same commit).
-- When Kris says "redo the narration over the table saw part" → in the booth: ← to that segment, R. From the CLI:
-  record elsewhere and `edits.punch_in`, or delete/trim the layers (`vlog set PROJ v3 in=/out=`).
-- Tests (scratchpad `narr/`): `test_punch.py` (inside / straddling / covering, clip sound untouched),
-  `ui_narr.py` (Playwright + `--use-fake-device-for-media-stream`: 5 takes, pause/resume, punch-in, R, undo/redo,
-  fit, burned captions), `check_mix.py` (the fake mic's 400 Hz beeps are in the preview exactly over the layers).
+  true, until?, replaces?}` → chunks → `record/{id}/finish` (finishes are chained client-side, so takes never race
+  on project.yaml). **Punch-in everywhere**: `punch` in the manifest makes `finalize_recording` call
+  `edits.punch_in(p, at, at + layer length, keep=new id)`: every other narration layer (`kind: voice` only —
+  unlinked clip sound is never touched) overlapping the take is trimmed (`out` to the take's start, or `in`/`at` to
+  its end), split around it (`split_voiceover`) or removed (< `MIN_PIECE` left), in the same commit as the new layer
+  = one undo step; the response carries `punched {removed, trimmed, split, seconds, redone}`. Narration never lies
+  over narration: a recovered take (Recover bar; the manifest keeps punch / until / replaces) and the one-shot
+  `POST /record` with kind voiceover punch the same way. (`POST /voiceovers`, importing an audio file, does not.)
+- `narration.py` extras behind ⋯: **fit pictures to voice** (`GET|POST /api/projects/{name}/narration/fit {ids?}`:
+  a timelapse (speed > 1.5) whose narration runs past its end is slowed — never below 1× — so the words end
+  `FIT_MARGIN` before it does; k = (b − a′)/(E − a′) with a′ where the words enter the segment, since
+  `follow_content` keeps them on their frames) and **captions** (`POST .../narration/captions {burn}`: Whisper
+  (`ai._whisper`) on each narration file, words cached in `cache/<file>.words.json`, only the part of a layer that
+  plays, grouped into ≤ 42-char / ≤ 3.5 s cues → `out/<title>.srt` (`GET .../narration/captions.srt`); `burn: true`
+  puts them on the clips as caption overlays, remembered in project.yaml `narration_captions` so a rerun / `DELETE
+  .../narration/captions` replaces only those; a fit re-lays burned captions in the same commit).
+- When Kris says "redo the narration over the table saw part" → select that clip (or mark the part with I / O), N,
+  N: the take covers exactly that stretch and replaces what was there; "that take was bad" → ⇧N; "narrate from
+  here" → click there, N, (with a clip selected: the "From the playhead" chip, once — it sticks), N, Space when
+  done; "fix just that sentence" → select its narration block on the VO lane, N, N. From the CLI: `edits.punch_in`, or delete/trim the layers (`vlog set PROJ v3
+  in=/out=`). When he says recording voice is clumsy, shorten *this* path; do not add a second one.
+- Tests (scratchpad, Playwright + `--use-fake-device-for-media-stream`; VP9/WebM clips so the headless player
+  shows pictures): `ui_voice.py` (72 checks: the four entry points are one strip, Esc/✕, timeline usable under it, M marker,
+  takes at the playhead / resume / marked range auto-stop / selected clip / selected narration, punch-in inside,
+  straddling, covering, redo, start-over, undo/redo, listen, ⋯ fit, ✕ mid-take, camera + screen recorder intact,
+  reload mid-take → Recover), `ui_live.py` (live player forced while open, a render finishing under a take),
+  `check_render.py` (the fake mic's beeps are in the preview only where the layers are).
 
 ## Development
 - `uv sync`; run with `.venv/bin/vlog ...`; GUI: `.venv/bin/vlog serve --port 8799`.

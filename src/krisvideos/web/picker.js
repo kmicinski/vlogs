@@ -653,7 +653,7 @@ async function fpFinished(j) {
 // the result: the plan's title and summary, how long it came out, and the invitation to narrate
 function fpNarrate() {
   fpResultClose();
-  if (typeof openNarrate === 'function') openNarrate(); else openRecorder('voiceover');
+  openNarrate();
 }
 function fpResult(j) {
   const pl = (j.info && j.info.plan) || {}, eng = FP_ENGINES[pl.engine] || FP_ENGINES[(j.info || {}).engine] || null;

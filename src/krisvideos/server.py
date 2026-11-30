@@ -1200,11 +1200,17 @@ def create_app(cfg: Config) -> FastAPI:
         punched = None
         if m["kind"] == "voiceover":
             at0 = max(0.0, float(m.get("at") or 0))
-            new_id = p.add_voiceover(rel, at0, mic=str(m.get("mic") or "")).id
-            if m.get("punch"):   # narration mode: the take replaces what was narrated under it (same commit = one undo step)
-                fd = file_duration(p, rel)
+            vo = p.add_voiceover(rel, at0, mic=str(m.get("mic") or ""))
+            new_id = vo.id
+            fd = file_duration(p, rel)
+            if m.get("until") is not None and fd and at0 + fd > float(m["until"]) + 0.02:
+                vo.src_out = round(max(edits.MIN_PIECE, float(m["until"]) - at0), 3)   # a take over a marked stretch ends where the stretch does
+            if m.get("punch"):   # the voice recorder: the take replaces what was narrated under it (same commit = one undo step)
+                redone = edits.drop_take(p, str(m.get("replaces") or ""), keep=new_id)   # a redo throws the take it redoes away
                 if fd:
-                    punched = edits.punch_in(p, at0, at0 + fd, keep=new_id, file_duration=lambda r: file_duration(p, r))
+                    punched = edits.punch_in(p, at0, at0 + (vo.src_out if vo.src_out is not None else fd), keep=new_id,
+                                             file_duration=lambda r: file_duration(p, r))
+                    punched["redone"] = redone
             if marks:   # markers dropped while narrating go on the clips that were playing at the time
                 try:
                     layout = render.compute_layout(p)
@@ -1268,7 +1274,9 @@ def create_app(cfg: Config) -> FastAPI:
              "started": dt.datetime.now().isoformat(timespec="seconds"), "bytes": 0, "seq": 0, "markers": [],
              "name": str(body.get("name") or ""), "box": body.get("box") or None, "mic": str(body.get("mic") or "")[:80],
              "cam": str(body.get("cam") or "")[:80],     # the camera's device label, kept on the clip like a mic name
-             "punch": bool(body.get("punch"))}           # narration mode: the take replaces the narration under it
+             "punch": bool(body.get("punch")),           # the voice recorder: the take replaces the narration under it
+             "until": float(body["until"]) if body.get("until") is not None else None,   # ... and is cut to end here (a marked stretch)
+             "replaces": str(body.get("replaces") or "")[:200]}   # ... and this earlier take's file goes (a redo)
         (rec_dir(p) / f"{rid}.part").write_bytes(b"")
         pb = body.get("pip")
         if isinstance(pb, dict):      # a second stream (the camera over a screen recording, or the other way round)
@@ -1366,7 +1374,8 @@ def create_app(cfg: Config) -> FastAPI:
         rid = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
         mime = file.content_type or "video/webm"
         m = {"id": rid, "kind": kind, "at": at, "fit": fit, "add": str(add).lower() in ("1", "true", "yes", "on"),
-             "mime": mime, "ext": "mp4" if "mp4" in mime else "webm", "started": dt.datetime.now().isoformat(timespec="seconds")}
+             "mime": mime, "ext": "mp4" if "mp4" in mime else "webm", "started": dt.datetime.now().isoformat(timespec="seconds"),
+             "punch": kind == "voiceover"}           # narration never lands on top of other narration
         try:
             import json
             m["markers"] = [float(t) for t in json.loads(markers or "[]")]
@@ -1448,7 +1457,7 @@ def create_app(cfg: Config) -> FastAPI:
         commit(p)
         return project_json(p) | {"new_id": v2.id}
 
-    # ---- narration mode (web/narrate.js): fit timelapses to the words over them, captions from the narration
+    # ---- narration extras (web/narrate.js, the recorder's ⋯ menu): fit timelapses to the words over them, captions
     @app.get("/api/projects/{name}/narration/fit")
     def narration_fit_get(name: str):
         from . import narration

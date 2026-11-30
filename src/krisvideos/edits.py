@@ -641,3 +641,13 @@ def punch_in(p: Project, a: float, b: float, keep: str = "", file_duration=lambd
     p.voiceovers.sort(key=lambda x: x.at)
     out["seconds"] = round(out["seconds"], 3)
     return out
+
+
+def drop_take(p: Project, file: str, keep: str = "") -> list[str]:
+    """Redoing a narration take: every narration layer that plays `file` (the earlier take, in however many
+    pieces later takes or splits left it) is removed. Returns the removed ids."""
+    if not file:
+        return []
+    gone = [v.id for v in p.voiceovers if v.kind == "voice" and v.file == file and v.id != keep]
+    p.voiceovers = [v for v in p.voiceovers if v.id not in gone]
+    return gone

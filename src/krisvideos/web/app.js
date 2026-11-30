@@ -17,7 +17,7 @@ let P = null, sel = null, selVo = null, selSting = null, selImg = null, selMusic
 const SELS = new Set();   // every selected id: clips (sN) and sounds on A2 / narration (vN); `sel` / `selVo` are the primary ones
 let T = 0, playing = false, job = null, pollTimer = null, lastYaml = '';
 const clock = { t0: 0, wall: 0 };
-// narration mode (narrate.js) steers the live player: noVoice = narration layers stay silent while a take records
+// the voice recorder (narrate.js) steers the live player: noVoice = narration layers stay silent while a take records
 // over them, duck = clip sound ducked as if narration played, forceLive = never switch to the rendered preview
 const LIVE = { noVoice: false, duck: false, forceLive: false };
 
@@ -139,7 +139,7 @@ async function openProject(name) {
   } catch { }
   if (typeof fpReattach === 'function') fpReattach(name);     // a first pass still running (picker.js)
 }
-const jobDone = (kind, t) => async () => { if (typeof nrJobDone === 'function' && nrJobDone(kind)) return;   // the narration booth is open: it takes the news without moving the playhead
+const jobDone = (kind, t) => async () => { if (typeof nrJobDone === 'function' && nrJobDone(kind)) return;   // the voice recorder is open: it takes the news without moving the playhead
   await refresh(); if (kind === 'preview') { seek(t, true); toast('Preview ready — the player now shows the real mix'); } else toast('Export complete'); };
 // The playhead stays on the frame it shows when an edit changes how long things run (a clip's speed, a trim, a
 // card's length): its time is re-derived from the clip under it and where in that clip's footage it was. Only when
@@ -1549,8 +1549,7 @@ $('#addBtn').onclick = e => popover(e.currentTarget, [
   { label: 'From files…', fn: () => openLibrary('files') },
   { label: 'Record camera…', k: 'R', fn: () => openRecorder('clip') },
   { label: 'Record screen (+ camera)…', fn: () => openRecorder('screen') },
-  { label: 'Record voiceover…', fn: () => openRecorder('voiceover') },
-  { label: 'Narrate the whole vlog…', k: 'N', fn: () => openNarrate() },
+  { label: 'Record voiceover…', k: 'N', fn: () => openNarrate() },
   '-',
   { label: 'Title card', fn: addTitleSheet },
   { label: 'Picture over the video…', k: '⌘V pastes', fn: () => pickImages() },
@@ -2469,7 +2468,7 @@ async function newProjectSheet(kind) {
 }
 $('#helpBtn').onclick = showHelp;
 function showHelp() {
-  const rows = [['space', 'play / pause'], ['I / O', 'mark in / out at the playhead'], ['X', 'mark the whole clip under the playhead'], ['⌫', 'cut out the marked part (no marks: delete the selected segment)'], ['K', 'keep only the marked part of the clip(s)'], ['S', 'split at the playhead (also C, ⌘K)'], ['Q / W', 'trim the clip\'s start / end to the playhead'], ['T', 'cut to a title card here'], ['← →', 'step one frame (⇧ for a second)'], ['↑ ↓', 'select previous / next segment (⇧ extends the selection)'], ['⇧-click / ⌘-click', 'select a range of clips / add or take out one (groups come along)'], ['⌘A', 'select every clip'], ['⌘G / ⇧⌘G', 'group the selected clips so they select and move together / ungroup'], ['⌘L', 'unlink a clip\'s sound from its picture (it gets its own block on A2) / link it back'], ['[ ]', 'move the selected segment(s)'], ['R', 'record (Space during a recording drops a marker)'], ['N', 'narrate: the voiceover booth (Space records / pauses, ← → segments, R redoes a segment)'], ['M', 'add / remove a marker at the playhead'], [', .', 'jump to the previous / next marker'], ['⌘V', 'paste a picture over the video at the playhead'], ['⌘Z / ⇧⌘Z', 'undo / redo'], ['⌘+ ⌘− ⌘0', 'zoom the timeline / fit'], ['esc', 'clear the marks / deselect / close'], ['F', 'fullscreen player'], ['⌘⏎', 'render preview'], ['⇧⌘⏎', 'export'], ['⌘N', 'new vlog']];
+  const rows = [['space', 'play / pause'], ['I / O', 'mark in / out at the playhead'], ['X', 'mark the whole clip under the playhead'], ['⌫', 'cut out the marked part (no marks: delete the selected segment)'], ['K', 'keep only the marked part of the clip(s)'], ['S', 'split at the playhead (also C, ⌘K)'], ['Q / W', 'trim the clip\'s start / end to the playhead'], ['T', 'cut to a title card here'], ['← →', 'step one frame (⇧ for a second)'], ['↑ ↓', 'select previous / next segment (⇧ extends the selection)'], ['⇧-click / ⌘-click', 'select a range of clips / add or take out one (groups come along)'], ['⌘A', 'select every clip'], ['⌘G / ⇧⌘G', 'group the selected clips so they select and move together / ungroup'], ['⌘L', 'unlink a clip\'s sound from its picture (it gets its own block on A2) / link it back'], ['[ ]', 'move the selected segment(s)'], ['R', 'record the camera or the screen (Space during a recording drops a marker)'], ['N', 'voiceover: opens the recorder under the player, N again records over the marked part / the selected clips / from the playhead (Space ends the take, ⇧N redoes it, L listens, esc closes)'], ['M', 'add / remove a marker at the playhead'], [', .', 'jump to the previous / next marker'], ['⌘V', 'paste a picture over the video at the playhead'], ['⌘Z / ⇧⌘Z', 'undo / redo'], ['⌘+ ⌘− ⌘0', 'zoom the timeline / fit'], ['esc', 'clear the marks / deselect / close'], ['F', 'fullscreen player'], ['⌘⏎', 'render preview'], ['⇧⌘⏎', 'export'], ['⌘N', 'new vlog']];
   sheet(`<h2>Keyboard</h2><div class="kbd-grid">${rows.map(([k, d]) => `<kbd>${k}</kbd><span>${d}</span>`).join('')}</div><p class="muted" style="margin-top:14px">Click the ruler to jump there (the faint red line shows where a click lands); drag the red playhead, or drag on the ruler while paused, to scrub — while playing, the playhead only moves when you let go. Shift-drag the ruler to mark a range and drag its edges to adjust it. Double-click a clip to re-trim it against the whole source. Pictures over the video sit on the pink lane above the clips: drag them to move, drag their ends to change how long they show, and drag them on the video to place them (corners resize). Drag the blue handles on a selected clip to trim, drag blocks to reorder. Music lives on the orange lane, anchored to the clips: splitting a clip keeps the song playing over both halves; select the music and use <b>✂ Split at playhead</b> to make pieces you can fade or delete on their own. <b>Log / Linear</b> switches how wide clips are drawn; ⌘-scroll zooms.</p><div class="foot"><button class="pill" data-close>Close</button></div>`);
 }
 
@@ -2486,13 +2485,16 @@ function pickMime(kind) {
     : ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
   return c.find(m => MediaRecorder.isTypeSupported(m)) || '';
 }
+// The camera / screen recorder (a sheet). Voice is recorded in the editor itself: narrate.js, openNarrate().
 async function openRecorder(mode = 'clip') {
+  if (mode === 'voiceover') return openNarrate();
   if (!navigator.mediaDevices) return toast('Recording needs a secure page: open https://videos.kmicinski.com (or localhost)', true);
+  closeNarrate();
   stop();
   const portrait = P.layout && P.layout.orientation === 'portrait';
   REC.mode = mode;
   sheet(`<div id="recBox">
-    <div class="inline" style="margin-bottom:12px"><h2 style="margin:0">Record</h2><span class="spacer"></span><div class="tabs" style="margin:0"><button class="tab ${mode === 'clip' ? 'active' : ''}" data-rm="clip">Camera clip</button><button class="tab ${mode === 'screen' ? 'active' : ''}" data-rm="screen">Screen</button><button class="tab ${mode === 'voiceover' ? 'active' : ''}" data-rm="voiceover">Voiceover</button></div></div>
+    <div class="inline" style="margin-bottom:12px"><h2 style="margin:0">Record</h2><span class="spacer"></span><div class="tabs" style="margin:0"><button class="tab ${mode === 'clip' ? 'active' : ''}" data-rm="clip">Camera clip</button><button class="tab ${mode === 'screen' ? 'active' : ''}" data-rm="screen">Screen</button></div></div>
     <video id="recPreview" autoplay muted playsinline class="${portrait ? 'portrait' : ''}"></video>
     <div id="recStage" class="recstage hidden" style="aspect-ratio:${canvasWH()[0]}/${canvasWH()[1]};width:min(100%, calc(42vh * ${(canvasWH()[0] / canvasWH()[1]).toFixed(4)}))"><video id="recMain" autoplay muted playsinline></video><div id="recPipBox" class="pipbox hidden"><video id="recPip" autoplay muted playsinline></video></div><div id="recShareHint" class="sharehint">Choose a screen or window to share.<br><small>Share a window (not the whole screen) if this app would otherwise be in the recording.</small></div></div>
     <div class="meter"><div class="lvl" id="recLvl"></div></div>
@@ -2510,7 +2512,6 @@ async function openRecorder(mode = 'clip') {
       ${field('Quality', '<select id="recQ"><option value="1080">1080p</option><option value="720">720p</option><option value="2160">4K (if supported)</option></select>')}
       ${field('Options', `<div class="inline"><label class="check" style="margin:0"><input type="checkbox" id="recMirror" checked> mirror</label><label class="check" style="margin:0"><input type="checkbox" id="recCover" ${portrait ? 'checked' : ''}> crop to fill</label></div>`)}
     </div>
-    <p id="recVoHint" class="muted hidden">The preview plays from <b id="recVoAt">${fmt(T)}</b> while you talk. Wear headphones. Clip audio is ducked under your voice.</p>
     <p class="muted rechint">While recording, press <b>Space</b> wherever you'll want to show pictures: it leaves a ◆ marker on the clip to come back to.</p>
     <div class="recctl"><button class="recbtn" id="recGo"><i></i></button><span id="recTime">0:00.0</span><button class="pill sm" id="recMark" disabled title="Drop a marker where you'll want to show pictures (Space)">◆ Marker <kbd>space</kbd></button><span id="recMarks"></span><span id="recMicBadge" class="hidden">⚠ not a good mic</span><span id="recStatus" class="muted"></span><span class="spacer"></span><button class="pill" id="recClose">Close</button></div>
   </div>`, { wide: true });
@@ -2606,10 +2607,9 @@ async function refreshDevices() {
 }
 if (navigator.mediaDevices) navigator.mediaDevices.addEventListener('devicechange', () => refreshDevices().catch(() => { }));
 function applyRecMode() {
-  const vo = REC.mode === 'voiceover', sc = recIsScreen();
-  $('#recPreview').classList.toggle('hidden', vo || sc); $('#recStage').classList.toggle('hidden', !sc); $('#recScreenOpts').classList.toggle('hidden', !sc);
-  $('#recCam').closest('.field').classList.toggle('hidden', vo); $('#recQ').closest('.field').classList.toggle('hidden', vo); $('#recCover').closest('label').classList.toggle('hidden', sc);
-  $('#recVoHint').classList.toggle('hidden', !vo); $('#recVoAt').textContent = fmt(T);
+  const sc = recIsScreen();
+  $('#recPreview').classList.toggle('hidden', sc); $('#recStage').classList.toggle('hidden', !sc); $('#recScreenOpts').classList.toggle('hidden', !sc);
+  $('#recCover').closest('label').classList.toggle('hidden', sc);
   if (sc) applyRecLayout();
 }
 // ---- screen takes: the shared screen/window and the camera, previewed in the chosen layout
@@ -2700,11 +2700,11 @@ function closeRecorder() { if (isRecording()) return toast('Stop the recording f
 window.addEventListener('beforeunload', e => { if (REC.recorder && REC.recorder.state === 'recording') { e.preventDefault(); e.returnValue = ''; } });
 async function startRecording() {
   if (!REC.stream) return toast('No input device', true);
-  const mime = pickMime(REC.mode === 'voiceover' ? 'voiceover' : 'clip');
+  const mime = pickMime('clip');
   REC.playFrom = T;
   // what gets recorded: the camera/mic stream, or for a screen take the shared screen (+ the camera as a
   // second stream, the inset) with the mic (+ computer sound) on both so either can be the main picture later
-  const cam = REC.mode === 'voiceover' ? '' : selectedCamLabel();
+  const cam = selectedCamLabel();
   let mainStream = REC.stream, pipStream = null, body = { kind: REC.mode, at: REC.playFrom, fit: $('#recCover').checked ? 'cover' : 'contain', mime, mic: selectedMicLabel(), cam };
   if (recIsScreen()) {
     if (!REC.screen) return toast('Choose a screen or window first', true);
@@ -2738,7 +2738,6 @@ async function startRecording() {
     REC.recorder2.onstart = () => { REC.t0.pip = performance.now(); sync(); };
   }
   REC.start = performance.now();
-  if (REC.mode === 'voiceover') { seek(REC.playFrom, true); play(); }
   REC.recorder.start(500);
   if (REC.recorder2) REC.recorder2.start(500);
   $('#recGo').classList.add('on');
@@ -2746,13 +2745,13 @@ async function startRecording() {
   if (q !== 'good') { flashWarn('⚠ Not using a good mic', q === 'none' ? 'No microphone is connected' : `Recording with “${micLabel}”`); $('#recMicBadge').classList.remove('hidden'); }
   const audioTrack = REC.stream.getAudioTracks()[0];
   if (audioTrack) audioTrack.onended = () => { if (REC.recorder && REC.recorder.state === 'recording') { flashWarn('⚠ Microphone disconnected', 'Recording stopped; the take so far is saved'); stopRecording(); } };
-  REC.timer = setInterval(() => { const el = $('#recTime'); if (!el) return; el.textContent = fmt((performance.now() - REC.start) / 1000); $('#recStatus').textContent = REC.failed ? `⚠ ${REC.failed} chunk(s) not saved yet` : `saved ${(REC.bytes / 1e6).toFixed(1)} MB`; if (REC.mode === 'voiceover' && !playing) stopRecording(); }, 250);
+  REC.timer = setInterval(() => { const el = $('#recTime'); if (!el) return; el.textContent = fmt((performance.now() - REC.start) / 1000); $('#recStatus').textContent = REC.failed ? `⚠ ${REC.failed} chunk(s) not saved yet` : `saved ${(REC.bytes / 1e6).toFixed(1)} MB`; }, 250);
 }
 async function sendChunk(seq, blob, attempt = 0, track = 'main') {
   try { const r = await api('POST', `/api/projects/${P.name}/record/${REC.session}/chunk?seq=${seq}&track=${track}`, blob); if (track === 'main') REC.bytes = r.bytes; REC.failed = 0; }
   catch (e) { if (attempt < 5 && e.status !== 409) { await new Promise(r => setTimeout(r, 500 * (attempt + 1))); return sendChunk(seq, blob, attempt + 1, track); } REC.failed++; }
 }
-// Space during a recording: a marker at this moment of the take (or, for narration, on the clip playing)
+// Space during a recording: a marker at this moment of the take
 function recMarker() {
   if (!(REC.recorder && REC.recorder.state === 'recording')) return;
   const t = (performance.now() - REC.start) / 1000;
@@ -2768,7 +2767,7 @@ window.addEventListener('keydown', e => {
   if (!e.repeat) recMarker();
 }, true);
 window.addEventListener('keyup', e => { if (e.key === ' ' && REC.recorder && REC.recorder.state === 'recording') { e.preventDefault(); e.stopPropagation(); } }, true);
-function stopRecording() { clearInterval(REC.timer); if ($('#recMark')) $('#recMark').disabled = true; $('#recGo') && $('#recGo').classList.remove('on'); $('#recMicBadge') && $('#recMicBadge').classList.add('hidden'); if (REC.mode === 'voiceover') stop(); if (REC.recorder2 && REC.recorder2.state === 'recording') REC.recorder2.stop(); if (REC.recorder && REC.recorder.state === 'recording') REC.recorder.stop(); }
+function stopRecording() { clearInterval(REC.timer); if ($('#recMark')) $('#recMark').disabled = true; $('#recGo') && $('#recGo').classList.remove('on'); $('#recMicBadge') && $('#recMicBadge').classList.add('hidden'); if (REC.recorder2 && REC.recorder2.state === 'recording') REC.recorder2.stop(); if (REC.recorder && REC.recorder.state === 'recording') REC.recorder.stop(); }
 async function finishRecording() {
   const secs = (performance.now() - REC.start) / 1000;
   if ($('#recStatus')) $('#recStatus').textContent = 'finishing…';
@@ -2778,8 +2777,8 @@ async function finishRecording() {
     const r = await api('POST', `/api/projects/${P.name}/record/${REC.session}/finish`);
     setProject(r.project);
     const nm = r.markers ? ` · ${r.markers} marker${r.markers > 1 ? 's' : ''} to add pictures at` : '';
-    toast((REC.mode === 'voiceover' ? `Voiceover added at ${fmt(REC.playFrom)}` : recIsScreen() ? 'Screen take added to the timeline · change its layout in the inspector' : 'Recording added to the timeline') + nm);
-    if (r.id && REC.mode !== 'voiceover') { select(r.id); const s = seg(); if (s && s.placed) seek(s.placed.start, true); }
+    toast((recIsScreen() ? 'Screen take added to the timeline · change its layout in the inspector' : 'Recording added to the timeline') + nm);
+    if (r.id) { select(r.id); const s = seg(); if (s && s.placed) seek(s.placed.start, true); }
     if ($('#recStatus')) { $('#recStatus').textContent = 'saved'; $('#recTime').textContent = '0:00.0'; }
   } catch (e) {
     toast('Save failed: ' + e.message + ' — trying again', true);
@@ -2838,7 +2837,7 @@ document.addEventListener('keydown', e => {
     case 't': ctxActions.title(); break;
     case 'r': openRecorder('clip'); break;
     case 'p': openPicker(); break;
-    case 'n': if (typeof openNarrate === 'function') openNarrate(); break;
+    case 'n': openNarrate(); break;      // the voice recorder (narrate.js; while it is open it takes N itself: record)
     case 'f': { const c = $('#canvas'); document.fullscreenElement ? document.exitFullscreen() : c.requestFullscreen && c.requestFullscreen(); break; }
     case '?': showHelp(); break;
     case 'Backspace': case 'Delete': e.preventDefault(); if (markRange()) cutRange(); else if (SELS.size > 1) removeSel(); else if (s) $('#segDelete').click(); else if (selImg) deleteImage(selImg); else if (selVo) $('#voDel').click(); else if (selSting) $('#stDel').click(); break;
@@ -2858,13 +2857,15 @@ window.addEventListener('resize', () => { if (P) { renderTimeline(); VP.fitCanva
 // `?record` (or `?record=screen` / `?record=voiceover`) is the quick-capture launch: open today's vlog
 // (made with the intro if it doesn't exist yet), put the playhead at the end so takes pile up in order,
 // and open the recorder with the camera live. The Mac's "Record vlog" launcher opens this URL.
+// `?record=voiceover` opens the voice recorder instead (the same strip as N; the playhead goes to the first clip).
 async function quickRecord(mode) {
   const d = new Date(), today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   const list = await api('GET', '/api/projects');
   if (!list.some(p => p.name === today)) await api('POST', '/api/projects', { name: today, opening: true });
   await loadProjects(today);
+  if (mode === 'voiceover') return openNarrate();
   seek(total(), true);
-  await openRecorder(['screen', 'voiceover'].includes(mode) ? mode : 'clip');
+  await openRecorder(mode === 'screen' ? 'screen' : 'clip');
 }
 (async () => {
   const q = new URLSearchParams(location.search);

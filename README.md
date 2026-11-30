@@ -89,7 +89,7 @@ A new vlog can pull that day's clips from Immich automatically (checkbox in *New
 in the order they were shot.
 
 ### Recording in the app
-Press **⏺ Record** (or `R`). Pick any camera and microphone the Mac sees (built-in, USB
+Press **⏺ Camera** (or `R`). Pick any camera and microphone the Mac sees (built-in, USB
 camera, capture card, audio interface). Recordings stream to disk every half second while
 you record; if anything crashes mid-take, the app offers to **Recover** the partial take on
 the next launch. Two modes:
@@ -116,14 +116,24 @@ for that spot (they're placed one after another from the marker), or jump betwee
   playhead** in the trimmer: the clip under the playhead is split so the frame comes in there and
   goes away when the framed part ends. The inset has its own **speed** on top of the clip's (a 4×
   timelapse in a corner while you talk) and a *Starts at* time in its own file.
-- **Voiceover**: the preview plays from the playhead while you talk. The narration becomes a
-  layer on the *Narration* lane under the timeline, starting at that time; clip audio is
-  ducked under your voice. Wear headphones. Narration layers are `voiceovers:` in the YAML.
-  A layer is handled like a clip's sound: a mic that only reached one channel is heard in both
-  ears (the inspector's *Channels* select overrides it), and **✂ Split at playhead** (in the
-  inspector, or the toolbar's ✂ with the layer selected) cuts it into two pieces that play on
-  from each other, so a piece can be dragged elsewhere, trimmed (*In → out*) or deleted. Any
-  layer may carry `in:`/`out:` (seconds in its file) and `channel:` in the YAML.
+
+**Voiceover** is not a mode of that recorder: press `N` (or **● Voiceover** in the header) and a
+recorder strip docks under the player, with the editor still fully usable around it. The strip
+says where the take will go: over the **marked part** (`I` / `O`), else over the **selected
+clips** (first to last), else **from the playhead** (click another one to choose it). `N` again
+(or the red button) records while the timeline plays; a take over a marked part or a selection
+stops by itself at its end, otherwise `Space` ends it. A take *replaces* whatever narration was
+already there (older takes are trimmed or split around it), so narration never piles up. `⇧N`
+redoes the take just made (or starts the current one over), `L` listens to it, `⌘Z` undoes it,
+`Esc` closes the strip. **⋯** has the count-in, captions from the narration and *slow the
+timelapses that end before your words do*. The narration becomes a layer on the *VO* lane
+under the timeline; clip audio is ducked under your voice. Wear headphones. Narration layers
+are `voiceovers:` in the YAML. A layer is handled like a clip's sound: a mic that only reached
+one channel is heard in both ears (the inspector's *Channels* select overrides it), and
+**✂ Split at playhead** (in the inspector, or the toolbar's ✂ with the layer selected) cuts it
+into two pieces that play on from each other, so a piece can be dragged elsewhere, trimmed
+(*In → out*) or deleted. Any layer may carry `in:`/`out:` (seconds in its file) and `channel:`
+in the YAML.
 
 Audio mixing: every clip and voiceover is measured (LUFS) on import and auto-gained toward
 a common level (*Match clip & voice levels*), music ducks under speech, and the final mix
