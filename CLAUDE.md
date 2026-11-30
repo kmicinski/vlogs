@@ -463,9 +463,11 @@ old ones. `--last` re-applies `cache/plan.json` without planning.
   marks, selection, Space = play, ⌘Z, every edit work while it is open; Esc / ✕ / the header button close it at once
   (no summary screen; a take in progress is ended and kept, it saves in the background).
 - **Where a take goes** (`nrTargets` / `nrTarget`, shown as chips in the strip, the one in force lit; a dashed red
-  band `#voSpan` on the timeline): the marked part (I / O) > the selection (clips: first to last; or selected
-  narration blocks on VO = re-record exactly that piece) > from the playhead (open-ended). Clicking a chip overrides
-  until the marks / selection change; playhead-vs-selection sticks as a habit (`kv.narrTarget` sel | head). A take
+  band `#voSpan` on the timeline): the marked part (I / O) > a selection made for it (several clips: first to last; or selected
+  narration blocks on VO = re-record exactly that piece) > from the playhead (open-ended). One selected clip is
+  only where he last clicked, so it stays a chip he can pick and the playhead wins, until he picks it once.
+  Clicking a chip overrides until the marks / selection change; playhead-vs-selection then sticks as a habit
+  (`kv.narrTarget` sel | head; unset = the rule above). A take
   over a stretch starts at its start (not the playhead) and stops by itself at its end: the mic runs `NR_TAIL`
   0.25 s on and the server cuts the layer at `until` (`record/start {until}` → `vo.src_out`), so it covers the
   stretch to the millisecond. Opening with the playhead at 0 or at the end moves it to the first clip.

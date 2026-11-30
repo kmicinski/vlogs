@@ -44,20 +44,22 @@ function nrTargets() {
   const out = [], r = markRange();
   if (r) out.push({ key: 'mark', a: r[0], b: r[1], label: 'Marked part' });
   const segs = selSegs().filter(s => s.placed), vos = selVos().filter(v => v.kind !== 'clip' && v.duration > 0);
-  if (segs.length) out.push({ key: 'sel', a: segs[0].placed.start, b: segs[segs.length - 1].placed.end, label: segs.length > 1 ? `${segs.length} selected clips` : segs[0].kind === 'title' ? 'Selected card' : 'Selected clip' });
-  else if (vos.length) out.push({ key: 'sel', a: Math.min(...vos.map(v => v.at)), b: Math.max(...vos.map(v => v.at + v.duration)), label: vos.length > 1 ? `${vos.length} selected takes` : 'Selected narration' });
+  if (segs.length) out.push({ key: 'sel', meant: segs.length > 1, a: segs[0].placed.start, b: segs[segs.length - 1].placed.end, label: segs.length > 1 ? `${segs.length} selected clips` : segs[0].kind === 'title' ? 'Selected card' : 'Selected clip' });
+  else if (vos.length) out.push({ key: 'sel', meant: true, a: Math.min(...vos.map(v => v.at)), b: Math.max(...vos.map(v => v.at + v.duration)), label: vos.length > 1 ? `${vos.length} selected takes` : 'Selected narration' });
   out.push({ key: 'head', a: T, b: null, label: 'From the playhead' });
   for (const t of out) if (t.b != null) t.b = Math.min(t.b, total());
   return out;
 }
 // The one in force: what Kris clicked in the strip (until the marks / selection change), else the marked part,
-// else the selection (unless he prefers the playhead: clicking "From the playhead" over a selection sticks,
-// `kv.narrTarget`), else the playhead.
+// else a selection he clearly made for this (several clips, or a narration take to redo), else the playhead.
+// One selected clip is just where he last clicked — every click selects — so it does not move the take off
+// the playhead unless he chose "Selected clip" in the strip before (the choice sticks, `kv.narrTarget`).
 function nrTarget(list = nrTargets()) {
   const sig = list.map(t => t.key + (t.b == null ? '' : `:${t.a.toFixed(2)}-${t.b.toFixed(2)}`)).join('|');
   if (sig !== NR.pickSig) { NR.pickSig = sig; NR.pick = null; }
   const by = k => list.find(t => t.key === k);
-  return by(NR.pick) || by('mark') || (lsGet('kv.narrTarget', 'sel') === 'sel' && by('sel')) || by('head');
+  const pref = lsGet('kv.narrTarget', ''), sel = by('sel');
+  return by(NR.pick) || by('mark') || (sel && (pref === 'sel' || (pref === '' && sel.meant)) ? sel : null) || by('head');
 }
 function nrPick(key) {
   NR.pick = key;
