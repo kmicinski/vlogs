@@ -95,6 +95,25 @@ const SPEED_MIN = 0.1, SPEED_MAX = 1000, MUTE_ABOVE = 20, PIP_FADE = 0.5;   // P
 const speedToSlider = v => Math.round(clamp(Math.log10(Math.max(SPEED_MIN, Math.min(SPEED_MAX, +v || 1))) + 1, 0, 4) * 100);   // 0..400
 const sliderToSpeed = x => { const v = Math.pow(10, x / 100 - 1); return v >= 10 ? Math.round(v) : v >= 2 ? Math.round(v * 4) / 4 : Math.round(v * 20) / 20; };
 const fmtSpeed = v => { v = +v || 1; return (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1).replace(/\.0$/, '') : (+v.toFixed(3)).toString()) + '×'; };
+// A timelapse's export cost. Each clip has a quick speed (`smooth_speed`: its keyframe gap × the frame rate, 28×
+// for iPhone footage): from there up the export reads keyframes only, and at exactly that speed (or twice it)
+// every output frame is one keyframe, as smooth as it gets. A timelapse slower than that has every frame of
+// its footage decoded for the few that are shown: 'slow' (20× takes about five times as long as 28×).
+const SLOW_FROM = 4;
+function speedZone(s) {
+  const t = s && s.kind === 'clip' && s.smooth_speed, v = (s && s.speed) || 1;
+  if (!t || t > 240 || v < SLOW_FROM) return null;
+  if (v < t - 0.01) return 'slow';
+  const k = v / t; return Math.abs(k - Math.round(k)) < 0.02 ? 'best' : 'quick';
+}
+const speedHint = s => {
+  const z = speedZone(s), t = s.smooth_speed, v = s.speed || 1;
+  const snd = v > MUTE_ABOVE ? ` Faster than ${MUTE_ABOVE}×: the sound is dropped.` : '';
+  if (z === 'slow') return `<span class="speedwarn">⚠ Slow to export at ${fmtSpeed(v)}: every frame of this footage is decoded for the few that are shown. <button class="link" id="spQuick">Use ${fmtSpeed(t)}</button> — just as smooth, and the export takes less than half as long (the sound is dropped).</span>`;
+  if (z === 'best') return `<span class="speedok">✓ ${fmtSpeed(v)} is this clip's quick speed: one keyframe per frame, smooth and quick to export.${snd}</span>`;
+  if (z === 'quick') return `<span class="muted" style="font-size:11px">Quick to export. ${fmtSpeed(t)} and ${fmtSpeed(2 * t)} move the most evenly for this footage.${snd}</span>`;
+  return `<span class="muted" style="font-size:11px">${v > MUTE_ABOVE ? `Faster than ${MUTE_ABOVE}×: the sound is dropped (timelapse).` : `Drag for the usual speeds, or type any number${t && t <= 240 ? ` — a timelapse exports quickest at ${fmtSpeed(t)} (slower ones, from ${SLOW_FROM}×, decode every frame)` : ' — 60× turns a minute into a second'}.`}</span>`;
+};
 const speedControl = (id, v) => `<div class="speedctl" id="${id}"><input type="range" class="sp-slider" min="0" max="400" step="1" value="${speedToSlider(v)}"><input type="number" class="sp-num" min="0.01" step="any" value="${+(+v || 1).toFixed(3)}"><span class="muted sp-x">×</span></div>`;
 function bindSpeed(id, onCommit) {
   const box = $('#' + id); if (!box) return; const sl = $('.sp-slider', box), num = $('.sp-num', box);
@@ -725,7 +744,7 @@ function renderTimeline() {
     if (s.group) b.style.setProperty('--gc', groupColor(s.group));
     b.style.left = `${blk.x0}px`; b.style.width = `${w}px`; b.dataset.id = s.id; b.draggable = true;
     const xf = s.placed.transition !== 'cut' ? '<div class="xf"></div>' : '';
-    const flags = `${s.speed && s.speed !== 1 ? ` ${fmtSpeed(s.speed)}` : ''}${s.fit === 'cover' ? ' ⤢' : ''}${s.pip && !s.pip.hidden ? ' ⧉' : ''}`;
+    const flags = `${s.speed && s.speed !== 1 ? (speedZone(s) === 'slow' ? ` <span class="spslow" title="Slow to export: use ${fmtSpeed(s.smooth_speed)}">⚠${fmtSpeed(s.speed)}</span>` : ` ${fmtSpeed(s.speed)}`) : ''}${s.fit === 'cover' ? ' ⤢' : ''}${s.pip && !s.pip.hidden ? ' ⧉' : ''}`;
     const meta = w > 44 ? `<div class="meta">${fmt(s.placed.duration)}${flags}</div>` : '';
     if (s.kind === 'title') {
       const black = !s.title && !s.image && (s.bg || '').toLowerCase() === '#000000';
@@ -1255,7 +1274,7 @@ function renderInspector() {
       (segMarkers(s).length ? field('Markers', `<div class="mklist">${segMarkers(s).map(mk => `<span class="mkchip"><button class="link" data-mkgo="${mk.t}" title="Jump here">◆ ${fmt(mk.t)}</button><button class="link muted" data-mkrm="${mk.src}" title="Remove this marker">✕</button></span>`).join('')}</div>`) : '') +
       field('Caption', `<input type="text" data-k="caption" value="${esc(s.caption || '')}" placeholder="lower third for the whole clip">`) +
       `<div class="field"><label>Text overlays</label><div id="ovList"></div><button class="link" id="ovAdd" style="align-self:flex-start">+ Add overlay at playhead</button></div>` +
-      field('Speed', speedControl('segSpeed', s.speed || 1) + `<span class="muted" style="font-size:11px">${(s.speed || 1) > MUTE_ABOVE ? `Faster than ${MUTE_ABOVE}×: the sound is dropped (timelapse).` : 'Drag for the usual speeds, or type any number — 60× turns a minute into a second.'}</span>`) +
+      field('Speed', speedControl('segSpeed', s.speed || 1) + speedHint(s)) +
       field('Fit', `<select data-k="fit"><option value="contain" ${s.fit !== 'cover' ? 'selected' : ''}>Letterbox (show everything)</option><option value="cover" ${s.fit === 'cover' ? 'selected' : ''}>Crop to fill</option></select>`) +
       lensInspectorHtml(s) +
       pipInspectorHtml(s) +
@@ -1287,6 +1306,7 @@ function renderInspector() {
   if ($('#segUnlink')) $('#segUnlink').onclick = () => unlinkSeg(s.id);
   if ($('#segLink')) $('#segLink').onclick = () => linkVo(s.audio_unlinked);
   bindSpeed('segSpeed', v => patchSeg(s.id, { speed: v }));
+  if ($('#spQuick')) $('#spQuick').onclick = () => patchSeg(s.id, { speed: s.smooth_speed });
   if (s.kind === 'clip') { bindPipInspector(s); bindLensInspector(s); }
   if ($('#segTrim')) $('#segTrim').onclick = () => openTrimmer([s.clip], { segId: s.id });
   $$('[data-mkgo]', el).forEach(b => b.onclick = () => { stop(); seek(+b.dataset.mkgo, true); });
@@ -1449,7 +1469,7 @@ function renderMultiInspector(el, close) {
   const what = [segs.length ? `${segs.length} clip${segs.length > 1 ? 's' : ''}` : '', vos.length ? `${vos.length} sound${vos.length > 1 ? 's' : ''}` : ''].filter(Boolean).join(' + ');
   el.innerHTML = `<h3>${what} ${close}</h3><div class="muted" style="margin:-6px 0 12px">${fmt(dur)} together · ⇧-click a range, ⌘-click to add or take out</div>
     <div class="actions" style="flex-wrap:wrap;gap:4px 12px">${segs.length > 1 ? `<button class="link" id="mGroup" title="${allGrouped ? '⇧⌘G' : '⌘G'}">${allGrouped ? 'Ungroup' : 'Group'}</button>` : ''}${clips.length ? `<button class="link" id="mMute">${clips.every(s => s.mute) ? 'Unmute' : 'Mute'}</button>` : ''}${canUnlink.length ? `<button class="link" id="mUnlink" title="⌘L">Unlink sound</button>` : ''}${canLink.length ? `<button class="link" id="mLink" title="⌘L">Link sound back</button>` : ''}<span class="spacer"></span><button class="link danger" id="mDelete" title="⌫">Delete all</button></div>` +
-    (clips.length ? `<div class="sep"></div>` + field('Speed (every clip)', speedControl('mSpeed', clips[0].speed || 1)) + (clips.some(s => s.media && s.media.has_audio) ? field('Voice (every clip)', `<select id="mPolish"><option value="">— leave as is —</option>${polishOptions(null)}</select>`) : '') +
+    (clips.length ? `<div class="sep"></div>` + field('Speed (every clip)', speedControl('mSpeed', clips[0].speed || 1) + (clips.some(c => speedZone(c) === 'slow') ? `<span class="speedwarn">⚠ ${clips.filter(c => speedZone(c) === 'slow').length} of these export slowly at their speed (every frame decoded). <button class="link" id="mQuick">Set them to their quick speed (${[...new Set(clips.filter(c => speedZone(c) === 'slow').map(c => fmtSpeed(c.smooth_speed)))].join(', ')})</button> — just as smooth; the vlog gets shorter.</span>` : '')) + (clips.some(s => s.media && s.media.has_audio) ? field('Voice (every clip)', `<select id="mPolish"><option value="">— leave as is —</option>${polishOptions(null)}</select>`) : '') +
       field('Lens (every clip)', `<select id="mLens"><option value="">— leave as is —</option><option value="same">Same as the first one (k1 ${((clips[0].lens_effective || {}).k1 || 0).toFixed(3)}, k2 ${((clips[0].lens_effective || {}).k2 || 0).toFixed(3)})</option><option value="camera">Each camera's own setting</option><option value="off">No correction</option></select>`) : '') +
     (segs.length ? field('Transition in (every segment)', `<select id="mTrans"><option value="">— leave as is —</option><option value="cut">cut</option><option value="fade">fade</option><option value="dip">dip</option><option value="default">default (${P.style.transition})</option></select>`) : '') +
     `<div class="sep"></div><div class="actions"><button class="link" id="mUp" title="[">← Move</button><button class="link" id="mDown" title="]">Move →</button></div>`;
@@ -1461,6 +1481,10 @@ function renderMultiInspector(el, close) {
   if ($('#mLink')) $('#mLink').onclick = async () => { for (const v of canLink) await linkVo(v.id); };
   $('#mDelete').onclick = removeSel;
   bindSpeed('mSpeed', x => patchSegs(cids, { speed: x }));
+  if ($('#mQuick')) $('#mQuick').onclick = () => guard(async () => {
+    const by = new Map(); clips.filter(c => speedZone(c) === 'slow').forEach(c => by.set(c.smooth_speed, [...(by.get(c.smooth_speed) || []), c.id]));
+    for (const [t, ids] of by) await patchSegs(ids, { speed: t });
+  });
   if ($('#mPolish')) $('#mPolish').onchange = e => {
     const val = e.target.value; if (!val) return;
     const good = clips.filter(s => s.good_mic);

@@ -230,6 +230,18 @@ def snap_speed(v: float) -> float:
     return float(min(NICE_SPEEDS, key=lambda s: abs(math.log(s) - math.log(v))))
 
 
+def quick_speed(p, src_rel: str, v: float, fps: float = 30.0) -> float:
+    """A timelapse speed moved onto the clip's quick-export speed when it is close (media.smooth_speed: 28x for
+    iPhone footage, or twice that): 24x and 32x become 28x, 48x and 64x become 56x. Just below it a timelapse
+    costs the most to export (every frame decoded); on it, one keyframe per output frame."""
+    from . import media
+    t = media.smooth_speed(media.keyframe_gap(p, src_rel), fps)
+    if not t or t < 4 or v < 0.7 * t:
+        return v
+    k = max(1, round(v / t))
+    return round(k * t, 3) if k <= 2 and 0.7 <= v / (k * t) <= 1.3 else v
+
+
 def _median(xs: list[float], default: float = 0.0) -> float:
     xs = sorted(xs)
     return xs[len(xs) // 2] if xs else default
@@ -1342,7 +1354,7 @@ def apply_plan(p, plan: Plan, keep_intro: bool = True) -> list[str]:
             if not pc.src or pc.out - pc.in_ <= 0 or not p.resolve(pc.src).exists():
                 continue
             s = Segment(kind="clip", id=fresh(), src=pc.src, in_=round(pc.in_, 3), out=round(pc.out, 3),
-                        speed=float(pc.speed or 1.0), mute=bool(pc.mute), note=pc.note)
+                        speed=quick_speed(p, pc.src, float(pc.speed or 1.0)), mute=bool(pc.mute), note=pc.note)
         new.append(s)
     p.timeline = keep + new
     ai.set_pending(p, [i for i in ai.pending(p) if any(s.id == i for s in p.timeline)])

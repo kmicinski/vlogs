@@ -5,6 +5,7 @@ import math
 import re
 import shutil
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -53,6 +54,80 @@ def proxy_current(path: Path) -> bool:
 
 def thumb_path(p: Project, src_rel: str) -> Path:
     return p.cache_dir / (Path(src_rel).name + ".thumb.jpg")
+
+
+# ---- keyframe gap: where a timelapse becomes cheap to export. A clip sped up so far that the output wants a
+# frame no more often than the file has keyframes (an iPhone: one every 0.933 s, so 28x at 30 fps) is exported
+# from its keyframes alone, one per output frame: as smooth as decoding everything, several times faster.
+# Slower timelapses decode every frame (20x: twenty frames read for each one shown).
+def gop_path(p: Project, src_rel: str) -> Path:
+    return p.cache_dir / (Path(src_rel).name + ".gop.json")
+
+
+def _gap_cached(p: Project, src_rel: str) -> tuple[bool, float | None]:
+    """(measured?, gap) from the cache file, which is good for one version of the clip."""
+    import json
+    try:
+        st = p.resolve(src_rel).stat()
+        d = json.loads(gop_path(p, src_rel).read_text())
+        if d.get("size") == st.st_size and d.get("mtime") == int(st.st_mtime):
+            return True, d.get("gop")
+    except (OSError, ValueError):
+        pass
+    return False, None
+
+
+def keyframe_gap(p: Project, src_rel: str) -> float | None:
+    """Seconds between a clip's keyframes (None: unknown), measured once per version of the clip."""
+    import json
+    known, gop = _gap_cached(p, src_rel)
+    if known:
+        return gop
+    src, f = p.resolve(src_rel), gop_path(p, src_rel)
+    try:
+        st = src.stat()
+    except OSError:
+        return None
+    gop = hw.keyframe_interval(src)
+    try:
+        p.cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f.name + f".{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps({"size": st.st_size, "mtime": int(st.st_mtime), "gop": gop}))
+        tmp.replace(f)
+    except OSError:
+        pass
+    return gop
+
+
+_gap_inflight: set = set()
+
+
+def keyframe_gaps(p: Project, rels) -> dict:
+    """{clip: keyframe gap} for the clips already measured; the others are measured in the background (the
+    editor's poll sees their cache files arrive)."""
+    out = {}
+    for rel in dict.fromkeys(rels):
+        known, gop = _gap_cached(p, rel)
+        if known:
+            out[rel] = gop
+            continue
+        key = (str(p.folder), rel)
+        if key in _gap_inflight:
+            continue
+        _gap_inflight.add(key)
+
+        def job(rel=rel, key=key):
+            try:
+                keyframe_gap(p, rel)
+            finally:
+                _gap_inflight.discard(key)
+        _thumbs.submit(job)
+    return out
+
+
+def smooth_speed(gop: float | None, fps: float) -> float | None:
+    """The slowest speed at which a clip exports from its keyframes alone (one per output frame)."""
+    return round(gop * fps, 2) if gop and fps else None
 
 
 def _hdr_vf(info: MediaInfo, w: int, h: int) -> list[str]:
@@ -257,6 +332,7 @@ def prepare(p: Project, src_rel: str, polish: bool = True) -> None:
     make_thumbnail(p, src_rel)
     src = p.resolve(src_rel)
     info = probe(src, p.cache_dir)
+    keyframe_gap(p, src_rel)
     if needs_proxy(info):
         make_proxy(p, src_rel)
     measure_loudness(src, p.cache_dir, "auto")    # + one-sided detection

@@ -210,11 +210,12 @@ GPU_DECODE_SHARDS = 3                  # shards decoding on NVDEC at once: an HE
 _gpu_decode_slots = threading.BoundedSemaphore(GPU_DECODE_SHARDS)
 GPU_DECODE_ERRORS = ("CUDA_ERROR", "No device available for decoder", "Hardware device setup failed",
                      "Failed setup for format cuda", "cuCtxCreate")
-# A timelapse decodes its keyframes only once the output wants a frame about as rarely as the file has them:
-# at 0.66 a 20x iPhone clip (a keyframe every 0.93 s, a frame wanted every 0.67 s) qualifies and shows ~21
-# distinct pictures a second instead of 30; decoding every frame of it was 80% of a long export's time
-# (32 cores saturated at ~1x real time; this way ~5x faster). 1.25 = never repeat a picture.
-KEYFRAMES_ONLY_MARGIN = float(os.environ.get("KRISVIDEOS_KEYFRAME_MARGIN", "0.66"))
+# A timelapse decodes its keyframes only once the output wants a frame no more often than the file has them
+# (an iPhone: a keyframe every 0.933 s, so from 28x at 30 fps, where each keyframe becomes exactly one output
+# frame): no picture is ever shown twice. Below that every frame is decoded, which is most of a long export's
+# time (tried 2026-12-01: keyframes only at 20x halved the export but showed 21 distinct pictures a second,
+# visibly unsmooth). The editor shows each clip's speed for this (`media.smooth_speed`).
+KEYFRAMES_ONLY_MARGIN = float(os.environ.get("KRISVIDEOS_KEYFRAME_MARGIN", "1.0"))
 
 
 def _hwdec(info: MediaInfo, hdr_mode: str, want_v: bool = True, speed: float = 1.0, path: Path | None = None,
@@ -239,10 +240,11 @@ def _hwdec(info: MediaInfo, hdr_mode: str, want_v: bool = True, speed: float = 1
         out += ["-hwaccel", "cuda"]
     if speed > 1 and path is not None:
         gop = hw.keyframe_interval(path)
-        if gop and speed / fps >= gop * KEYFRAMES_ONLY_MARGIN:
-            # dropped in the demuxer: the decoder never sees the other packets (`-skip_frame nokey` on the CPU
-            # decoder is as slow as decoding everything: 48 s vs 9 s for an 11-minute clip)
-            out += ["-discard:v", "nokey"]
+        if gop and speed / fps >= gop * KEYFRAMES_ONLY_MARGIN - 1e-3:
+            # on the GPU the decoder skips them (exact timestamps); on the CPU that is as slow as decoding
+            # everything (48 s vs 9 s for an 11-minute clip), so the demuxer drops the other packets instead
+            # (its frames come out stamped up to 0.17 s early: _on_keyframes leaves room for that)
+            out += ["-skip_frame", "nokey"] if "-hwaccel" in out else ["-discard:v", "nokey"]
     return out
 def lens_params(override, cam: str, lenses: list) -> tuple[float, float] | None:
     """The (k1, k2) barrel-distortion correction for a picture: the clip's own setting (a tuple), nothing
@@ -391,6 +393,47 @@ def _delay(seconds: float) -> str:
     return f"adelay={int(round(seconds * 1000))}:all=1,asetpts=N/SR/TB"
 
 
+_kf_after: dict[tuple, float | None] = {}
+
+
+def _keyframe_after(path: Path, t: float) -> float | None:
+    """When the first keyframe at or after `t` is shown (None: unknown, or none within 4 s)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (str(path), st.st_size, int(st.st_mtime), round(t, 3))
+    if key not in _kf_after:
+        kf = None
+        try:
+            r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", f"{max(0.0, t - 0.02):.3f}%+4",
+                                "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", str(path)],
+                               capture_output=True, text=True, timeout=30)
+            for line in r.stdout.splitlines():
+                parts = line.split(",")
+                if len(parts) >= 2 and "K" in parts[1] and parts[0] not in ("", "N/A"):
+                    pts = float(parts[0])
+                    if pts >= t - 1e-3 and (kf is None or pts < kf):
+                        kf = pts
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            kf = None
+        _kf_after[key] = kf
+    return _kf_after[key]
+
+
+def _on_keyframes(path: Path, seek_at: float, step: float) -> float:
+    """The seek point of a keyframes-only timelapse moved (by at most half a grid step: half an output frame)
+    so the file's keyframes fall on the grid's ticks. The grid is anchored at the seek point; with a keyframe
+    every step (28x for an iPhone) and the keyframes half a step off it, the smallest timestamp wobble puts
+    two in one tick and none in the next, and every fourth output frame repeats."""
+    kf = _keyframe_after(path, seek_at)
+    if kf is None or step <= 0:
+        return seek_at
+    d = ((kf - seek_at) + step / 2) % step - step / 2
+    new = seek_at + d
+    return new if new >= 0 else new + step
+
+
 def _lead_in(src_in: float, info, rate: float) -> tuple[float, float]:
     """Where to start reading a clip for a piece that begins at `src_in`, and how much lead-in that is: SEEK_BACK
     before the in point (a whole number of frames of the `rate` grid, so the grid anchored at the in point lands on
@@ -525,9 +568,12 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = hw.DEFAULT_HDR_M
             # read from SEEK_BACK before the in point so the frame shown *at* the in point is there even when the file
             # has no frame between (fps clones it across the gap); trim takes the lead-in off again on the frame grid
             seek_at, back = _lead_in(pl.src_in, info, FPS / s.speed) if want_v else (pl.src_in, 0.0)
+            dec = _hwdec(info, hdr_mode, want_v, s.speed, src, FPS)
+            if "nokey" in dec and seek_at > 0:
+                seek_at = _on_keyframes(src, seek_at, s.speed / FPS)
             seek = ["-ss", f"{seek_at:.3f}"] if seek_at > 0 else []
             src_len = (pl.src_out - pl.src_in) + 0.25 * s.speed
-            k = add_input(only + _hwdec(info, hdr_mode, want_v, s.speed, src, FPS) + seek + ["-t", f"{src_len + back:.3f}", "-i", str(src)])
+            k = add_input(only + dec + seek + ["-t", f"{src_len + back:.3f}", "-i", str(src)])
             vchain = _grid_chain(FPS, s.speed, back, src_len)
             if s.speed != 1.0:
                 vchain.append(f"setpts=PTS/{s.speed:.6g}")

@@ -110,6 +110,22 @@ their pictures. Server: `POST /split` `/cut` `/keep`; `POST /segments` takes `in
 `at_time` (insert at a timeline time, splitting there) and returns `new_id`. Imports take
 `add: false` (Immich jobs report `added`) so the GUI can open the clips in the trimmer instead.
 
+**Timelapse export cost and each clip's "quick speed" (2026-12-01).** A long export is CPU-bound, not
+core-starved: 6 parts at once already keep all 32 threads busy (11 at once measured no faster), and most of the
+work is decoding every frame of the sped-up footage. A clip sped up so far that the output wants a frame no more
+often than the file has keyframes exports from its keyframes alone (`render.KEYFRAMES_ONLY_MARGIN` = 1.0: never
+repeat a picture). That speed is `media.smooth_speed` = keyframe gap × fps: **28x for iPhone footage** (a keyframe
+every 28 frames); at exactly it (or twice it) each output frame is one keyframe. Measured on a 2-minute slice: 20x
+= 99 s, 28x = 43 s, both smooth. Do NOT lower the margin to make 20x quick: tried, 21 distinct pictures a second,
+Kris saw it at once ("it's not smooth anymore"). Details that matter: GPU inputs use `-skip_frame nokey`, CPU inputs
+`-discard:v nokey` (the CPU decoder's skip is as slow as decoding everything; discard stamps frames up to 0.17 s
+early); `render._on_keyframes` moves such a piece's seek point by up to half a grid step so the keyframes sit on
+the grid's ticks (without it a mid-clip seek half a step off the keyframes repeated every 4th frame). The editor
+shows it (`app.js speedZone` / `speedHint`): a clip from 4x up to its quick speed is marked ⚠ on the timeline and
+in the inspector, with "Use 28×" (and one button for a whole selection); `planner.quick_speed` moves planned
+speeds near it onto it (20/24/32 → 28, 48/64 → 56). The gap is measured once per clip into `cache/<clip>.gop.json`
+(`media.keyframe_gap`; in the background on first load, the state signature picks it up).
+
 Preparing clips runs in three background lanes (since 2026-11-29) so cheap, visible things never wait behind slow ones:
 `media._thumbs` (every clip's thumbnail first, written atomically), `media._pool` (proxy, then loudness: what the editor
 needs to play the clip), `media._later` (the polished sound for renders, `prepare_polish`). The queue is in memory, so a

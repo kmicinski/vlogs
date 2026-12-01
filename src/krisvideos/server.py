@@ -318,7 +318,7 @@ def create_app(cfg: Config) -> FastAPI:
             for rel in (s.src if s.kind == "clip" else None, s.pip.src if getattr(s, "pip", None) else None):
                 if rel and rel not in seen:
                     seen.add(rel)
-                    for f in (media.thumb_path(p, rel), media.proxy_path(p, rel)):
+                    for f in (media.thumb_path(p, rel), media.proxy_path(p, rel), media.gop_path(p, rel)):
                         try:
                             parts.append(f.stat().st_mtime_ns)
                         except OSError:
@@ -405,6 +405,7 @@ def create_app(cfg: Config) -> FastAPI:
         except Exception:
             layout = None
         placed = {pl.seg.id: pl for pl in layout.placed} if layout else {}
+        gaps = media.keyframe_gaps(p, [s.src for s in p.timeline if s.kind == "clip" and infos.get(s.src)])
         segs = []
         for s in p.timeline:
             d = s.to_dict()
@@ -434,6 +435,9 @@ def create_app(cfg: Config) -> FastAPI:
                 d["thumb_url"] = media_url(p, f"cache/{Path(s.src).name}.thumb.jpg") if st["thumb"] else None
                 d["prep_failed"] = media.FAILED.get((str(p.folder), s.src))   # why it has no proxy (the editor stops waiting)
                 d["src_url"] = media_url(p, s.src)
+                # the slowest speed at which this clip exports from its keyframes alone (smooth and quick); a
+                # timelapse slower than this decodes every frame (the editor marks it)
+                d["smooth_speed"] = media.smooth_speed(gaps.get(s.src), layout.fps if layout else 30)
                 d["channel"] = s.channel
                 d["one_sided"] = media.one_sided(f, p.cache_dir) if info else None
                 d["channel_effective"] = media.effective_channel(f, p.cache_dir, s.channel, compute=False) if info else "stereo"
