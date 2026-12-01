@@ -1141,7 +1141,7 @@ def render_parallel(p: Project, mode: str, infos: dict, hdr_mode: str, progress,
     work.mkdir(parents=True, exist_ok=True)
     windows = list(zip(bounds[:-1], bounds[1:]))
     if status:
-        status(f"rendering {len(windows)} parts on {workers} cores…")
+        status(f"rendering {len(windows)} parts, {workers} at a time on all {os.cpu_count()} cores…")
 
     done: dict[str, float] = {}
     lock = threading.Lock()
