@@ -210,7 +210,11 @@ GPU_DECODE_SHARDS = 3                  # shards decoding on NVDEC at once: an HE
 _gpu_decode_slots = threading.BoundedSemaphore(GPU_DECODE_SHARDS)
 GPU_DECODE_ERRORS = ("CUDA_ERROR", "No device available for decoder", "Hardware device setup failed",
                      "Failed setup for format cuda", "cuCtxCreate")
-KEYFRAMES_ONLY_MARGIN = 1.25   # decode keyframes only when the output wants a frame at most every 1/1.25 GOPs
+# A timelapse decodes its keyframes only once the output wants a frame about as rarely as the file has them:
+# at 0.66 a 20x iPhone clip (a keyframe every 0.93 s, a frame wanted every 0.67 s) qualifies and shows ~21
+# distinct pictures a second instead of 30; decoding every frame of it was 80% of a long export's time
+# (32 cores saturated at ~1x real time; this way ~5x faster). 1.25 = never repeat a picture.
+KEYFRAMES_ONLY_MARGIN = float(os.environ.get("KRISVIDEOS_KEYFRAME_MARGIN", "0.66"))
 
 
 def _hwdec(info: MediaInfo, hdr_mode: str, want_v: bool = True, speed: float = 1.0, path: Path | None = None,
@@ -236,7 +240,9 @@ def _hwdec(info: MediaInfo, hdr_mode: str, want_v: bool = True, speed: float = 1
     if speed > 1 and path is not None:
         gop = hw.keyframe_interval(path)
         if gop and speed / fps >= gop * KEYFRAMES_ONLY_MARGIN:
-            out += ["-skip_frame", "nokey"]
+            # dropped in the demuxer: the decoder never sees the other packets (`-skip_frame nokey` on the CPU
+            # decoder is as slow as decoding everything: 48 s vs 9 s for an 11-minute clip)
+            out += ["-discard:v", "nokey"]
     return out
 def lens_params(override, cam: str, lenses: list) -> tuple[float, float] | None:
     """The (k1, k2) barrel-distortion correction for a picture: the clip's own setting (a tuple), nothing
