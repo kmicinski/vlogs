@@ -92,7 +92,7 @@ input[type=color] { width: 30px; height: 30px; border: 0; padding: 0; background
 .playbtn:hover { background: #e6e6eb; }
 
 /* ---------- bars */
-#jobBar, #doneBar, #recoverBar { display: flex; align-items: center; gap: 10px; padding: 6px 12px; background: var(--surface); border-radius: 10px; box-shadow: var(--shadow); font-size: 12px; }
+#jobBar, #doneBar, #recoverBar, #pairBar { display: flex; align-items: center; gap: 10px; padding: 6px 12px; background: var(--surface); border-radius: 10px; box-shadow: var(--shadow); font-size: 12px; }
 #jobBar .bar { flex: 1; height: 4px; background: #e2e2e6; border-radius: 2px; overflow: hidden; }
 #jobBar .fill { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
 #doneBar .msg { color: var(--ok); font-weight: 500; }
@@ -789,3 +789,4 @@ body.vo-rec #v2Lane { pointer-events: none; }
 #canvas video#voCam { z-index: 5; object-fit: cover; transform: scaleX(-1); background: #000; }
 #canvas video#voCam.corner { inset: auto 4% 7% auto; width: 30%; height: auto; aspect-ratio: 16 / 9; border-radius: 10px; box-shadow: 0 4px 18px rgba(0,0,0,.4); }
 #canvas video.lyrv.boxed { inset: auto; transform: translate(-50%, -50%); object-fit: cover; box-shadow: 0 4px 18px rgba(0,0,0,.35); }
+#pairBar { background: #eef4ff; } #pairBar .msg { font-weight: 500; }

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import re
 import shutil
@@ -19,7 +20,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import ai, calib, chrono, edits, library, media, render, titles
+from . import ai, calib, chrono, edits, library, media, pairing, render, titles
 from .cli import new_project as make_project, masthead_rel, move_project, sting_rel
 from .edits import title_at
 from .config import Config, clean_lenses, lens_for
@@ -326,6 +327,10 @@ def create_app(cfg: Config) -> FastAPI:
                     parts.append((str(p.folder), rel) in media.FAILED)
         a = ai_json(p)
         parts += [a["pending"], a["busy"], len(a["log"]), a["log"][-1].get("t") if a["log"] else 0]
+        try:
+            parts.append(pairs_file(p).stat().st_mtime_ns)      # a camera's file found to be a second recording of a take
+        except OSError:
+            parts.append(0)
         for f in (p.out_dir / "preview.mp4", p.out_dir / p.output_filename()):
             try:
                 parts.append(f.stat().st_mtime_ns)
@@ -334,6 +339,54 @@ def create_app(cfg: Config) -> FastAPI:
         h = HISTORY.get(p)
         parts += [bool(h["undo"]), bool(h["redo"])]
         return hashlib.sha1(repr(parts).encode()).hexdigest()[:16]
+
+    # ---- a separately recorded camera, paired with the app's takes by sound (pairing.py)
+    def pairs_file(p: Project) -> Path:
+        return p.cache_dir / "pairs.json"
+
+    def pairs_read(p: Project) -> dict:
+        try:
+            return json.loads(pairs_file(p).read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def pairs_write(p: Project, d: dict) -> None:
+        p.cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = pairs_file(p).with_suffix(".tmp")
+        tmp.write_text(json.dumps(d))
+        tmp.replace(pairs_file(p))
+
+    def pairs_json(p: Project) -> list[dict]:
+        """What the editor offers: each camera file found to have recorded takes that are still in use here."""
+        used = set(pairing.takes(p, ""))
+        out = []
+        for src, ms in pairs_read(p).items():
+            live = [m for m in ms if m.get("ref") in used]
+            if live and p.resolve(src).exists():
+                out.append({"src": src, "name": Path(src).name, "takes": len(live), "seconds": round(sum(m.get("common") or 0 for m in live), 1)})
+        return out
+
+    def pair_check(folder: Path, rel: str) -> None:
+        """A clip landed: did it also record takes made in the app? (Runs in the slow lane; a camera's hour of
+        sound takes seconds to read.)"""
+        try:
+            p = Project.load(folder)
+            if Path(rel).name.startswith("REC_"):       # a take made here: nothing to pair it with yet
+                return
+            cams = [rel]
+            found = pairs_read(p)
+            changed = False
+            for cam in cams:
+                if not pairing.takes(p, cam) or not p.resolve(cam).exists():
+                    continue
+                ms = pairing.to_json(pairing.find(p, cam))
+                if ms or cam in found:
+                    found[cam] = ms
+                    changed = True
+            if changed:
+                pairs_write(p, {k: v for k, v in found.items() if v})
+        except Exception as e:      # never in the way of an import
+            print(f"[pairing] {rel}: {e}")
 
     def commit(p: Project, follow: bool = True) -> None:
         """Save the project, recording the previous text for undo. Pictures and videos over the video and
@@ -581,6 +634,7 @@ def create_app(cfg: Config) -> FastAPI:
             "can_undo": bool(h["undo"]), "can_redo": bool(h["redo"]),
             "target_lufs": p.audio.target_lufs, "match_levels": p.audio.match_levels,
             "ai": ai_json(p),
+            "pairs": pairs_json(p),
             "sig": state_sig(p),
         }
 
@@ -1060,6 +1114,35 @@ def create_app(cfg: Config) -> FastAPI:
             raise HTTPException(400, str(e))
         commit(p)
         return project_json(p) | {"new_ids": [b.id for b in made]}
+
+    @app.get("/api/projects/{name}/pair")
+    def pair_find(name: str, src: str):
+        """Which takes made in the app the file `src` also recorded, and where (pairing.find)."""
+        p = peek(name)
+        if not p.resolve(src).exists():
+            raise HTTPException(404, f"missing {src}")
+        return {"src": src, "matches": pairing.to_json(pairing.find(p, src))}
+
+    @app.post("/api/projects/{name}/pair")
+    def pair_apply(name: str, body: dict):
+        """Use the picture of the camera's file `src` wherever a take it also recorded is used (one undo step);
+        `dismiss: true` only stops offering it."""
+        p = load(name)
+        src = str(body.get("src") or "")
+        found = pairs_read(p)
+        if body.get("dismiss"):
+            found.pop(src, None)
+            pairs_write(p, found)
+            return project_json(p)
+        if not p.resolve(src).exists():
+            raise HTTPException(404, f"missing {src}")
+        ms = pairing.apply(p, src)
+        if not ms:
+            raise HTTPException(400, "that file does not seem to have recorded any of the takes made here (no sound in common)")
+        found.pop(src, None)
+        pairs_write(p, found)
+        commit(p)
+        return project_json(p) | {"paired": pairing.to_json(ms)}
 
     # ---- V2: videos over the main track (project.videos)
     @app.post("/api/projects/{name}/videos")
@@ -2194,6 +2277,9 @@ def create_app(cfg: Config) -> FastAPI:
         elif ai.pending(pp) != had:
             pp.save()                         # only the waiting list changed: not an undo step
 
+    if not getattr(pairing, "_server_hooked", False):
+        media.ON_LAND.append(lambda p, rel: media._later.submit(pair_check, p.folder, rel))
+        pairing._server_hooked = True
     if not getattr(ai, "_server_hooked", False):
         media.ON_LAND.append(lambda p, rel: ai.analyze_async(p.folder, rel, cfg))   # not after prepare: no proxy wait
         ai.AFTER.append(on_analyzed)

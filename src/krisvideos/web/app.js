@@ -197,8 +197,19 @@ function setProject(p) {
   T = clamp(T, 0, total());
   renderTimeline(); renderInspector();
   AUD.projectChanged(); VP.projectChanged();
+  paintPairs();
   if (P.final && !P.final.stale) { $('#doneBar').classList.remove('hidden'); $('#doneBar .msg').textContent = `Exported ${P.final.path.split('/').pop()} · ${(P.final.size / 1e6).toFixed(1)} MB`; }
   else $('#doneBar').classList.add('hidden');
+}
+// A clip that turned out to be a second recording of takes made here (a better camera rolling on its own,
+// found by its sound: pairing.py): one bar offers to use its picture for them.
+function paintPairs() {
+  const bar = $('#pairBar'), pr = (P.pairs || [])[0];
+  if (!pr) { bar.classList.add('hidden'); return; }
+  bar.classList.remove('hidden');
+  $('.msg', bar).textContent = `${pr.name} also recorded ${pr.takes === 1 ? 'a take' : `${pr.takes} takes`} you made here (${fmt(pr.seconds)})`;
+  $('#pairUse').onclick = () => guard(async () => { const p = await api('POST', `/api/projects/${P.name}/pair`, { src: pr.src }); setProject(p); toast(`Your picture now comes from ${pr.name}, lined up by its sound; the sound is still your microphone's · ⌘Z undoes`); });
+  $('#pairNo').onclick = () => guard(async () => setProject(await api('POST', `/api/projects/${P.name}/pair`, { src: pr.src, dismiss: true })));
 }
 // The auto-cut runs in the background as clips are analyzed: say what it took out (once per event)
 const AI_SEEN = {};
