@@ -46,7 +46,7 @@ should keep going into the next clip" → `--continue` or change `to`. A credit 
 is drawn by `titles.render_credit` in a corner (`style.credit_position`/`credit_seconds` defaults)
 when the cue starts; `render.credit_spans` lists them. `project.music` (the green loop under
 everything) still exists for old projects; the GUI offers "Turn into music over the clips". GUI menu
-(`musicMenu`): "Continue the intro song here" is the default (target = marked range > selected clip >
+(`musicItems`, the last group of **+ Add**): "Continue the intro song here" is the default (target = marked range > selected clip >
 clip under the playhead), "Other music here…" opens `musicSheet` (song picker, `GET/POST
 /api/projects/{name}/songs`, draggable start window with audition).
 The intro sting comes from config `intro_sting`.
@@ -226,9 +226,11 @@ could not start there ("now i can't actually insert myself past the end of the v
 
 **One home for each action (2026-12-02).** Kris: the UI "has gotten out of control"; "no slop". The header is
 Make clips · Mix (the mode switch) · + Add · ● Voiceover · Export · ⚙; the toolbar is play · ✂ Split · ⛓ All tracks ·
-(marked-range chip) · ♫ Music · zoom · ?. Removed as duplicates: Pick clips (it is + Add's first item, key P), Script (project menu:
+(marked-range chip) · zoom · ?. Removed as duplicates: Pick clips (it is + Add's first item, key P), Script (project menu:
 "Edit the script…"), Render preview (first item of Export, ⌘⏎), Mark in / Mark out (keys I / O, ⇧-drag on the ruler),
-Title here and + Title (+ Add ▸ "Title card at the playhead…", key T), the record and music items inside + Add.
+Title here and + Title (+ Add ▸ "Title card at the playhead…", key T), the record items inside + Add. Music lives in
++ Add (its last group, "Continue the intro song here" first): the toolbar's ♫ Music button was the first cut, Kris
+looked for the item in + Add and asked for it back (2026-12-02), so the toolbar button went instead.
 **Do not add a second entry point for something that has one, and do not add a button for something a key or an
 existing menu does**; a new feature gets one place.
 

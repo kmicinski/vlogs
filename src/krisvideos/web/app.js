@@ -1420,7 +1420,6 @@ const ctxActions = {
   trimStart: () => { const L = locate(T); if (L && L.seg.kind === 'clip') patchSeg(L.seg.id, { in: L.seg.placed.src_in + L.off * (L.seg.speed || 1) }).then(() => seek(L.seg.placed.start, true)); },
   trimEnd: () => { const L = locate(T); if (L && L.seg.kind === 'clip') patchSeg(L.seg.id, { out: L.seg.placed.src_in + L.off * (L.seg.speed || 1) }); },
   music: () => { selMusic = true; SELS.clear(); sel = selB = selVo = selSting = selImg = null; renderInspector(); renderTimeline(); if (!(P.music && P.music.file)) pickMusic(); },
-  musicMenu: () => musicMenu($('[data-act=musicMenu]')),
 };
 $$('#ctx [data-act]').forEach(b => b.onclick = () => ctxActions[b.dataset.act]());
 paintLinked();
@@ -1736,7 +1735,7 @@ function renderStingInspector(el, m, close) {
 }
 function renderMusicInspector(el, close) {
   const m = P.music;
-  el.innerHTML = `<h3>Background loop ${close}</h3><p class="muted" style="margin:-6px 0 12px">One song looping under the whole vlog. For music you can split, fade and move with the clips, use <b>♫ Music</b> instead (or turn this one into that below).</p>` +
+  el.innerHTML = `<h3>Background loop ${close}</h3><p class="muted" style="margin:-6px 0 12px">One song looping under the whole vlog. For music you can split, fade and move with the clips, use <b>+ Add ▸ Other music here…</b> instead (or turn this one into that below).</p>` +
     field('File', `<div class="inline"><input type="text" id="muFile" value="${esc(m.file || '')}" placeholder="none"><button class="link" id="muPick">Choose…</button></div>`) +
     (m.file ? field('Volume', `<input type="range" id="muVol" min="0" max="1" step="0.02" value="${m.volume}">`) +
       `<div class="check"><input type="checkbox" id="muDuck" ${m.duck ? 'checked' : ''}><label for="muDuck">Duck under speech</label></div>` +
@@ -1759,8 +1758,9 @@ function renderMusicInspector(el, close) {
 }
 
 // ================================================================== add menu / library
-// One menu for everything that goes *into* the vlog. Recording has its own two buttons (● Voiceover, ⏺ Camera),
-// music its own menu next to the timeline; nothing is offered in two places.
+// One menu for everything that goes *into* the vlog, music included (its items are the last group: Kris looks
+// for "Continue the intro song here" in this menu). Recording has its own homes (● Voiceover, Make clips);
+// nothing is offered in two places.
 $('#addBtn').onclick = e => popover(e.currentTarget, [
   { label: "Pick the day's clips…", k: 'P', fn: () => openPicker() },
   { label: "This week's footage → first pass…", fn: () => openPicker({}) },
@@ -1772,6 +1772,8 @@ $('#addBtn').onclick = e => popover(e.currentTarget, [
   { label: 'Masthead card', fn: () => guard(async () => { const at = sel ? P.timeline.findIndex(s => s.id === sel) + 1 : null; const p = await api('POST', `/api/projects/${P.name}/segments`, { kind: 'masthead', at }); setProject(p); const ns = at == null ? p.timeline[p.timeline.length - 1] : p.timeline[at]; if (ns) { select(ns.id); seek(ns.placed.start, true); } }) },
   '-',
   { label: 'Put clips in shooting order', fn: () => guard(async () => { const r = await api('POST', `/api/projects/${P.name}/sort`); setProject(r); toast(r.moved ? 'Clips are in the order they were shot (⌘Z undoes)' : 'Already in shooting order'); }) },
+  '-',
+  ...musicItems(),
 ]);
 // Music goes over clips as cues anchored to them (the orange lane). The default is to continue the intro
 // song where it last stopped; "Other music here…" opens a sheet to pick a song and where in it to begin.
@@ -1794,7 +1796,6 @@ function musicItems() {
   if (P.music && P.music.file) items.push({ label: 'Background loop…', fn: () => ctxActions.music() });
   return items;
 }
-function musicMenu(anchor) { popover(anchor, musicItems()); }
 async function addMusic(file, cont = false, extra = {}) {
   const tgt = musicTarget(); if (!tgt && !extra.whole) return toast('Select a clip or mark a range first');
   await guard(async () => {
