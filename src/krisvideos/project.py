@@ -436,6 +436,8 @@ class Segment:
     # shared
     transition: str | None = None   # transition INTO this segment: cut | fade | dip (None = project default)
     transition_duration: float | None = None
+    take: str = ""                  # made by a voice-recorder take that ran past the end of the vlog (the take's file):
+                                    # redoing that take removes it
     note: str = ""                  # free-form, ignored by renderer
 
     # ------------------------------------------------------------------ io
@@ -478,6 +480,7 @@ class Segment:
         seg.transition = d.get("transition")
         if d.get("transition_duration") is not None:
             seg.transition_duration = float(d["transition_duration"])
+        seg.take = str(d.get("take") or "")
         seg.note = str(d.get("note") or "")
         return seg
 
@@ -543,6 +546,8 @@ class Segment:
             d["transition"] = self.transition
         if self.transition_duration is not None:
             d["transition_duration"] = self.transition_duration
+        if self.take:
+            d["take"] = self.take
         if self.note:
             d["note"] = self.note
         d["id"] = self.id

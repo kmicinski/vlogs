@@ -873,13 +873,19 @@ def punch_in(p: Project, a: float, b: float, keep: str = "", file_duration=lambd
 
 def drop_take(p: Project, file: str, keep: str = "") -> list[str]:
     """Redoing a narration take: every narration layer that plays `file` (the earlier take, in however many
-    pieces later takes or splits left it) is removed. Returns the removed ids."""
+    pieces later takes or splits left it) is removed, with the pictures of him it made: videos over the video,
+    and the stretch of main track a take that ran past the end of the vlog added. Returns the removed ids."""
     if not file:
         return []
     gone = [v.id for v in p.voiceovers if v.kind == "voice" and v.file == file and v.id != keep]
     p.voiceovers = [v for v in p.voiceovers if v.id not in gone]
     p.videos = [b for b in p.videos if b.take != file]         # ... and the pictures of him recorded with it
-    return gone
+    tail = [s.id for s in p.timeline if s.take == file]        # ... and what it added to the end of the vlog
+    if tail:
+        order = [s.id for s in p.timeline]
+        p.timeline = [s for s in p.timeline if s.take != file]
+        _reanchor_music(p, order)
+    return gone + tail
 
 
 def punch_videos(p: Project, a: float, b: float) -> int:

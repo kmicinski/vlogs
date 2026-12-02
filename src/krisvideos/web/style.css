@@ -791,3 +791,34 @@ body.vo-rec #v2Lane { pointer-events: none; }
 #canvas video.lyrv.boxed { inset: auto; transform: translate(-50%, -50%); object-fit: cover; box-shadow: 0 4px 18px rgba(0,0,0,.35); }
 #pairBar { background: #eef4ff; } #pairBar .msg { font-weight: 500; }
 #voScenes button.on kbd { background: transparent; color: inherit; opacity: .55; }
+
+/* ---- Make clips: the recorder as a page under the header (a page-sized sheet) */
+#modeSw { margin-left: 10px; border-radius: 999px; }
+#modeSw button { padding: 5px 14px; border-radius: 999px; font-size: 12.5px; }
+#modeSw button.on { font-weight: 600; }
+body.making #modeSw button.on { background: var(--danger); color: #fff; }
+body.making #addBtn, body.making #exportBtn, body.making #gearBtn, body.making #projBtn { pointer-events: none; opacity: .4; }
+#sheet.page { inset: 52px 0 0 0; background: var(--bg); align-items: stretch; justify-content: stretch; }
+#sheet.page .sheetbox { width: 100%; max-height: none; border-radius: 0; box-shadow: none; background: transparent; padding: 16px 20px; overflow: hidden; }
+#sheet.page #sheetBody { height: 100%; }
+#sheet.page #recBox { height: 100%; display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 18px; }
+.mk-main { min-width: 0; min-height: 0; overflow-y: auto; background: var(--surface); border-radius: 14px; padding: 14px 16px; box-shadow: var(--shadow); }
+.mk-head { display: flex; align-items: center; gap: 14px; margin-bottom: 10px; font-size: 12px; }
+#recView { position: relative; background: #000; border-radius: 12px; overflow: hidden; display: flex; justify-content: center; }
+#sheet.page #recPreview { max-height: calc(100vh - 400px); min-height: 200px; border-radius: 0; }
+#recPlay { position: absolute; inset: 0; background: #000; display: flex; }
+#recPlay video { width: 100%; height: 100%; object-fit: contain; }
+#recPlay #recPlayX { position: absolute; top: 10px; left: 10px; background: rgba(255,255,255,.92); }
+#sheet.page .recgrid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.mk-side { min-height: 0; display: flex; flex-direction: column; background: var(--surface); border-radius: 14px; padding: 14px 12px 12px; box-shadow: var(--shadow); }
+.mk-side h3 { margin: 0 4px 10px; font-size: 13px; font-weight: 600; }
+#recList { flex: 1; min-height: 0; overflow-y: auto; }
+.mk-row { display: flex; align-items: center; gap: 10px; padding: 6px; border-radius: 10px; cursor: pointer; }
+.mk-row:hover { background: var(--surface2); }
+.mk-row.on { background: var(--accent-soft); }
+.mk-row img, .mk-row .mk-ph { width: 64px; height: 36px; border-radius: 6px; object-fit: cover; background: #000; flex: none; }
+.mk-row div { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.mk-row small { color: var(--muted); }
+.mk-row .mk-play { color: var(--muted); font-size: 11px; }
+.mk-empty { margin: 4px; line-height: 1.5; }
+#recSum { margin: 10px 4px 0; font-size: 12px; }

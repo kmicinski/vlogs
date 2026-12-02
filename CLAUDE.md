@@ -192,9 +192,41 @@ undo step; `{dismiss: true}`; `GET …/pair?src=` lists matches). CLI `vlog pair
 yet: pairing a scene take recorded with no webcam at all, re-pairing after more takes are made, multi-camera.
 Test: `v2/t/ui_pair.py` (10). When he says "use the Sony's footage for my talking bits" → `vlog pair PROJ file`.
 
+**Make clips · Mix, and takes past the end of the vlog (2026-12-02, evening).** Kris recorded himself in the voice
+recorder (scene Me) in a brand-new vlog and the take was cut off after 2.5 s: a take ended where the vlog ended and
+could not start there ("now i can't actually insert myself past the end of the video or record a long clip!!"), then:
+"what i want is to be able to switch into 'making clips' mode before we mix everything together mode".
+- **Make clips** = the camera / screen recorder as a page of its own (it was a sheet): the header's `#modeSw`
+  **Make clips · Mix** switch, key **R** (in the editor: opens it; on the page: starts / stops a clip), Esc = back to
+  Mix (never while a clip records; clicking Mix mid-clip ends the clip, keeps it, then leaves). app.js
+  `openRecorder` builds the same `#recBox` (all the recorder's ids and logic are unchanged) into a page-sized sheet
+  (`sheet(html, {page: true})`, `#sheet.page`, `body.making` dims + Add / Export / ⚙ / the vlog menu), with the live
+  camera large and the list **Clips you've made** on the right (`recMade()` = `REC_*` clips on the main track, in
+  order; click = play it back where the camera is (`recPlayClip`), ✕ = off the vlog, ⌘Z works). Every clip made there
+  goes onto the **end** of the main track (`at: 1e9`), however long: 100 s tested, chunks go to disk as they come
+  and the page keeps a copy only of the first 150 MB (`REC_KEEP`; a longer take that fails to save is in Recover).
+  Space while recording is still a marker. The toolbar's ⏺ Camera button is gone (the switch is its one home).
+  This is the mode he asked for by name; the older rule stands for *narration*: the voice strip never hides the
+  timeline. Test: scratchpad `v2/t/ui_make.py` (16), `ui_long.py`.
+- **The voice recorder no longer stops at the end.** An open take (from the playhead) that reaches the end goes on
+  (`take.past`, `nrPast`; the clock is the take's own), and N with the playhead at the end starts there (a vlog with
+  no clips opens the strip at the end). Past the end there is no footage, so the picture is his camera whatever the
+  scene (`nrAtEnd()`: `#voCam` full frame, black without a camera, "2 shows you"), and the camera's recorder now
+  starts *before* the microphone's when the camera is open (`nrCamSync`, a negative `offset`), so his picture is
+  there from the first word. `finalize_recording` (server.py; `TAIL_MIN` 0.3 s): `head` = the part within the vlog,
+  `tail` = the rest. A take that **began at the end** with the camera on = one clip of him on the main track with
+  its own sound (`made: "clip"`, no narration layer, the VO file is deleted): one thing to trim / split / move, the
+  same thing Make clips produces. A take that **crossed** the end keeps his voice in one piece (the narration layer,
+  untrimmed) and the main track goes on under it with his camera, muted, from the moment the vlog ended; black card
+  (`title: ''`, bg black) for any stretch with no camera picture (no camera at all → the whole tail). Everything a
+  take adds to the main track carries `Segment.take` (the take's file, like `VideoLayer.take`): a redo
+  (`edits.drop_take`) removes it and records from the same end (`tgt.end` in narrate.js; the response has `take`,
+  `made`, `span`, `grew`). Marked-part / selection takes still stop at their end. Test: `v2/t/ui_tail.py` (25).
+- Not built: a video on V2 cannot yet hang past the end of the main track (the export ends with V1).
+
 **One home for each action (2026-12-02).** Kris: the UI "has gotten out of control"; "no slop". The header is
-+ Add · ● Voiceover · Export · ⚙; the toolbar is play · ✂ Split · ⛓ All tracks · (marked-range chip) · ⏺ Camera ·
-♫ Music · zoom · ?. Removed as duplicates: Pick clips (it is + Add's first item, key P), Script (project menu:
+Make clips · Mix (the mode switch) · + Add · ● Voiceover · Export · ⚙; the toolbar is play · ✂ Split · ⛓ All tracks ·
+(marked-range chip) · ♫ Music · zoom · ?. Removed as duplicates: Pick clips (it is + Add's first item, key P), Script (project menu:
 "Edit the script…"), Render preview (first item of Export, ⌘⏎), Mark in / Mark out (keys I / O, ⇧-drag on the ruler),
 Title here and + Title (+ Add ▸ "Title card at the playhead…", key T), the record and music items inside + Add.
 **Do not add a second entry point for something that has one, and do not add a button for something a key or an
@@ -569,8 +601,8 @@ old ones. `--last` re-applies `cache/plan.json` without planning.
 - **One way to record voice**, inside the editor: `web/narrate.js` `openNarrate()` docks a dark strip (`#voBar`, in
   `index.html` between the player and the timeline; CSS block "the voice recorder" in style.css). Every entry point
   is that strip: key N, header "● Voiceover" (toggles), Add ▸ "Record voiceover…", `?record=voiceover`, the first
-  pass's "Start narrating", `openRecorder('voiceover')` (redirects). The recorder sheet (`openRecorder`, R, "⏺ Camera")
-  is camera + screen only and closes the strip. Kris hated the booth because it locked him in ("the narration view
+  pass's "Start narrating", `openRecorder('voiceover')` (redirects). The Make clips page (`openRecorder`, R, the
+  header switch) is camera + screen only and closes the strip. Kris hated the booth because it locked him in ("the narration view
   sucks, it locks me in"): never build a mode that hides the timeline again. The strip is non-modal — clicks,
   marks, selection, Space = play, ⌘Z, every edit work while it is open; Esc / ✕ / the header button close it at once
   (no summary screen; a take in progress is ended and kept, it saves in the background).

@@ -273,6 +273,7 @@ def _box(v) -> tuple | None:
 # KRISVIDEOS_REMOTE=1/0 overrides (e.g. a Mac serving the GUI over the network).
 REMOTE = os.environ.get("KRISVIDEOS_REMOTE", "1" if sys.platform != "darwin" else "0") == "1"
 UPLOAD_KINDS = ("files", "folder", "music", "image", "images")
+TAIL_MIN = 0.3      # seconds a narration take must run past the end of the vlog to make the vlog longer
 
 
 def create_app(cfg: Config) -> FastAPI:
@@ -1444,61 +1445,128 @@ def create_app(cfg: Config) -> FastAPI:
                 pip_rel = media.ingest_recording(p, ppart, "clip", f"{m['id']}-{pm.get('name') or 'pip'}", container=pm.get("ext", "webm"))
             except Exception as e:
                 print(f"[record] inset stream of {m['id']} could not be converted: {e}")
-        # a narration take with the camera running (the voice recorder's scenes): the camera's stream is kept only
-        # when he switched to a scene that shows him
+        # a narration take with the camera running (the voice recorder's scenes): the camera's stream is kept when
+        # he switched to a scene that shows him, or talked on past the end of the vlog
         scenes = sorted(([max(0.0, float(t)), str(sc)] for t, sc in (m.get("scenes") or [])), key=lambda e: e[0])
         cam_rel = None
-        if pm and m["kind"] == "voiceover" and ppart.exists() and ppart.stat().st_size >= 1000 and any(sc != "footage" for _, sc in scenes):
+        if pm and m["kind"] == "voiceover" and ppart.exists() and ppart.stat().st_size >= 1000:
+            wanted = any(sc != "footage" for _, sc in scenes)
+            if not wanted and m.get("until") is None:       # ... or it may have run past the end (as the vlog is without the take it redoes)
+                try:
+                    q = load(p.name)
+                    edits.drop_take(q, str(m.get("replaces") or ""))
+                    end = render.compute_layout(q).total if q.timeline else 0.0
+                    wanted = max(0.0, float(m.get("at") or 0)) + (file_duration(q, rel) or 0.0) - end >= TAIL_MIN
+                except Exception:
+                    wanted = True
+        if pm and m["kind"] == "voiceover" and ppart.exists() and ppart.stat().st_size >= 1000 and wanted:
             try:
                 cam_rel = media.ingest_recording(p, ppart, "clip", f"{m['id']}-cam", container=pm.get("ext", "webm"))
             except Exception as e:
                 print(f"[record] camera stream of {m['id']} could not be converted: {e}")
         p = load(p.name)
         marks = sorted(max(0.0, float(t)) for t in m.get("markers") or [])
-        punched = None
+        punched, span, grew, made = None, None, 0.0, "voice"
         if m["kind"] == "voiceover":
             at0 = max(0.0, float(m.get("at") or 0))
-            vo = p.add_voiceover(rel, at0, mic=str(m.get("mic") or ""))
-            new_id = vo.id
             fd = file_duration(p, rel)
-            if m.get("until") is not None and fd and at0 + fd > float(m["until"]) + 0.02:
-                vo.src_out = round(max(edits.MIN_PIECE, float(m["until"]) - at0), 3)   # a take over a marked stretch ends where the stretch does
-            if m.get("punch"):   # the voice recorder: the take replaces what was narrated under it (same commit = one undo step)
-                redone = edits.drop_take(p, str(m.get("replaces") or ""), keep=new_id)   # a redo throws the take it redoes away
-                if fd:
-                    punched = edits.punch_in(p, at0, at0 + (vo.src_out if vo.src_out is not None else fd), keep=new_id,
-                                             file_duration=lambda r: file_duration(p, r))
-                    punched["redone"] = redone
-                    edits.punch_videos(p, at0, at0 + (vo.src_out if vo.src_out is not None else fd))   # his picture goes with his words
+            # a redo throws the take it redoes away first (same commit = one undo step): what that take added to
+            # the end of the vlog goes too, so this one starts from the same end
+            redone = edits.drop_take(p, str(m.get("replaces") or "")) if m.get("punch") else []
+            # A take that runs past the end of the vlog makes the vlog longer (TAIL_MIN: less is the recorder's lag).
+            # head = how much of it lies within the vlog as it was.
+            head = tail = 0.0
+            if m.get("until") is None and fd:
+                try:
+                    end0 = render.compute_layout(p).total if p.timeline else 0.0
+                    at0 = min(at0, end0)
+                    head = end0 - at0
+                    tail = fd - head if fd - head >= TAIL_MIN else 0.0
+                except Exception:
+                    tail = 0.0
+            # the camera's file against the narration's: the camera started `d` seconds after the microphone
+            # (before it when negative), measured from their sound, else as the page reported it
+            d = cdur = 0.0
             if cam_rel and fd:
-                # scenes → videos over the video: where he switched to himself, the camera covers the picture (or
-                # sits in a corner) for exactly that stretch, in step with the words (the two recorders started a
-                # moment apart: measured from their sound, else as the page reported it)
-                length = vo.src_out if vo.src_out is not None else fd
-                d = float(pm.get("offset") or 0.0)          # seconds the camera started after the microphone
+                d = float(pm.get("offset") or 0.0)
                 lag = media.audio_offset(p.resolve(rel), p.resolve(cam_rel), expect=-d)
                 if lag is not None:
                     d = -lag
                 try:
                     cinfo = probe(p.resolve(cam_rel), p.cache_dir)
+                    cdur = cinfo.duration or 0.0
                     aspect = cinfo.height / cinfo.width if cinfo.width and cinfo.height else 9 / 16
                     lay = render.compute_layout(p)
                     canvas = (lay.width, lay.height)
                 except Exception:
                     aspect, canvas = 9 / 16, (1920, 1080)
-                evs = scenes if scenes and scenes[0][0] <= 0.05 else [[0.0, "footage"]] + scenes
-                shown = 0
-                for i, (t, sc) in enumerate(evs):
-                    a, b = min(t, length), min(evs[i + 1][0] if i + 1 < len(evs) else length, length)
-                    if sc == "footage" or b - a < 0.3:
-                        continue
-                    layer = p.add_video(cam_rel, round(at0 + a, 3), src_in=round(max(0.0, a - d), 3), src_out=round(max(0.1, b - d), 3),
-                                        fit="cover", cam=str(m.get("cam") or ""), take=rel)
-                    if sc == "corner":
-                        layer.box = edits.pip_anchor_box(0.3, str(pm.get("pos") or "br"), aspect, canvas)
-                    shown += 1
-                if not shown:                               # every switch was a slip: nothing uses the camera's file
-                    p.resolve(cam_rel).unlink(missing_ok=True)
+            c0 = max(head, d)                                   # where in the take his picture can take over
+            cam_tail = bool(tail and cam_rel and (d + cdur) - c0 >= TAIL_MIN)
+            mic, cam = str(m.get("mic") or ""), str(m.get("cam") or "")
+
+            def more_card(seconds: float) -> None:              # no picture of him for this stretch: black
+                p.add_title("", duration=round(seconds, 3), bg="#000000", transition="cut", take=rel)
+
+            def more_cam(a: float, b: float, own_sound: bool) -> Segment:     # take time a..b: his camera on the main track
+                seg = p.add_clip(cam_rel, fit="cover", transition="cut", take=rel, cam=cam, mute=not own_sound)
+                seg.in_ = round(max(0.0, a - d), 3)
+                if d + cdur > b + 0.02:
+                    seg.out = round(b - d, 3)
+                if own_sound:
+                    seg.mic = mic
+                    if media.good_mic(mic, cfg.good_mics):
+                        seg.polish = "off"
+                return seg
+
+            if cam_tail and c0 < TAIL_MIN:
+                # The take began at the end of the vlog with the camera on: it is simply a clip of him on the main
+                # track, with its own sound (one thing to trim, split and move). No narration layer.
+                seg = more_cam(0.0, fd, True)
+                new_id, made = seg.id, "clip"
+                p.resolve(rel).unlink(missing_ok=True)
+            else:
+                vo = p.add_voiceover(rel, at0, mic=mic)
+                new_id = vo.id
+                if m.get("until") is not None and fd and at0 + fd > float(m["until"]) + 0.02:
+                    vo.src_out = round(max(edits.MIN_PIECE, float(m["until"]) - at0), 3)   # a take over a marked stretch ends where the stretch does
+                length = vo.src_out if vo.src_out is not None else fd
+                if m.get("punch") and fd:   # the voice recorder: the take replaces what was narrated under it
+                    punched = edits.punch_in(p, at0, at0 + length, keep=new_id, file_duration=lambda r: file_duration(p, r))
+                    punched["redone"] = redone
+                    edits.punch_videos(p, at0, at0 + length)    # his picture goes with his words
+                if tail:
+                    # Past the end his voice stays one piece (this narration) and the main track goes on under it:
+                    # his camera, silent, from the moment the vlog ended; black where there is no camera picture.
+                    if cam_tail:
+                        if c0 - head >= 0.05:
+                            more_card(c0 - head)
+                        more_cam(c0, fd, False)
+                        if fd - (d + cdur) >= TAIL_MIN:
+                            more_card(fd - (d + cdur))
+                    else:
+                        more_card(tail)
+                if cam_rel and fd:
+                    # scenes → videos over the video: where he switched to himself, the camera covers the picture (or
+                    # sits in a corner) for exactly that stretch, in step with the words
+                    upto = min(length, head) if tail else length
+                    evs = scenes if scenes and scenes[0][0] <= 0.05 else [[0.0, "footage"]] + scenes
+                    for i, (t, sc) in enumerate(evs):
+                        a, b = min(t, upto), min(evs[i + 1][0] if i + 1 < len(evs) else upto, upto)
+                        if sc == "footage" or b - a < 0.3:
+                            continue
+                        layer = p.add_video(cam_rel, round(at0 + a, 3), src_in=round(max(0.0, a - d), 3), src_out=round(max(0.1, b - d), 3),
+                                            fit="cover", cam=cam, take=rel)
+                        if sc == "corner":
+                            layer.box = edits.pip_anchor_box(0.3, str(pm.get("pos") or "br"), aspect, canvas)
+            if cam_rel and not any(b.file == cam_rel for b in p.videos) and not any(s.kind == "clip" and s.src == cam_rel for s in p.timeline):
+                p.resolve(cam_rel).unlink(missing_ok=True)      # he never showed himself: nothing uses the camera's file
+                cam_rel = None
+            if tail:
+                try:
+                    grew = round(render.compute_layout(p).total - (at0 + head), 3)
+                except Exception:
+                    grew = round(tail, 3)
+            span = [round(at0 + head, 3), round(at0 + head + grew, 3)] if made == "clip" else [round(at0, 3), round(at0 + (length if not tail else fd), 3)]
             if marks:   # markers dropped while narrating go on the clips that were playing at the time
                 try:
                     layout = render.compute_layout(p)
@@ -1550,7 +1618,8 @@ def create_app(cfg: Config) -> FastAPI:
         out = {"added": rel, "id": new_id, "markers": len(marks), "project": project_json(p)}
         if m["kind"] == "voiceover" and m.get("punch"):
             out["punched"] = punched
-        if m["kind"] == "voiceover" and cam_rel:
+        if m["kind"] == "voiceover":
+            out.update(take=rel, made=made, span=span, grew=grew)     # grew: seconds this take added to the end of the vlog
             out["cuts"] = sum(1 for b in p.videos if b.take == rel)
         return out
 

@@ -13,6 +13,7 @@
   <span id="projMeta" class="meta"></span>
   <button id="undoBtn" class="iconbtn" title="Undo (⌘Z)" disabled><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4 2.5 7.5 6 11"/><path d="M3 7.5h6.5a3.5 3.5 0 0 1 0 7H8"/></svg></button>
   <button id="redoBtn" class="iconbtn" title="Redo (⇧⌘Z)" disabled><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m10 4 3.5 3.5L10 11"/><path d="M13 7.5H6.5a3.5 3.5 0 0 0 0 7H8"/></svg></button>
+  <div id="modeSw" class="seg" title="Make clips: record yourself, clip after clip (R). Mix: put it all together."><button data-mode="make">Make clips</button><button data-mode="mix" class="on">Mix</button></div>
   <span class="spacer"></span>
   <button id="addBtn" class="pill">+ Add</button>
   <button id="narrateBtn" class="pill narrate" title="Record your voice over the vlog: at the playhead, over the marked part, or over the selected clips (N)"><i class="narr-dot"></i>Voiceover</button>
@@ -74,7 +75,6 @@
         <button class="link" data-act="linked" id="linkedBtn"></button>
         <span id="rangeChip" class="hidden"><span id="rangeLbl"></span><button class="link" data-act="keepRange" title="Trim the clip(s) so only the marked part remains (K)">Keep <kbd>K</kbd></button><button class="link danger" data-act="cutRange" title="Remove the marked part and close the gap (⌫)">Cut out <kbd>⌫</kbd></button><button class="link muted" data-act="clearRange" title="Clear the marks (esc)">✕</button></span>
         <span class="ctxright">
-          <button class="link" data-act="record" title="Record the camera or the screen (R)">⏺ Camera</button>
           <button class="link" data-act="musicMenu" title="Music over the marked range, the selected clip, or the whole vlog">♫ Music</button>
           <span class="zoom"><button class="link muted" id="scaleBtn"></button><button class="iconbtn sm" id="zoomOut" title="Zoom out (⌘−)">−</button><button class="link muted" id="zoomFit" title="Fit (⌘0)">fit</button><button class="iconbtn sm" id="zoomIn" title="Zoom in (⌘+)">+</button></span>
           <button class="iconbtn sm" id="helpBtn" title="Keyboard shortcuts (?)">?</button>

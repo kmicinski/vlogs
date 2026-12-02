@@ -72,7 +72,6 @@ function nrPick(key) {
 async function openNarrate() {
   if (!P) return;
   if (NR.open) return;
-  if (!P.timeline.length) return toast('Add some clips first');
   if (isRecording()) return toast('Stop the recording first');
   if (!navigator.mediaDevices) return toast('Recording needs a secure page: open https://videos.kmicinski.com (or localhost)', true);
   if (typeof closePicker === 'function' && typeof PK !== 'undefined' && PK.open) closePicker();
@@ -82,9 +81,9 @@ async function openNarrate() {
   LIVE.forceLive = true;                     // takes are recorded against the live timeline (a rendered preview has the old narration baked in)
   $('#voBar').classList.remove('hidden'); $('#narrateBtn').classList.add('on');
   VP.projectChanged();
-  if (T >= total() - 0.3 || T < 0.05) {      // nowhere yet: the first clip after the intro cards
+  if (T < 0.05) {                            // nowhere yet: the first clip after the intro cards (no clips: the end, where the vlog goes on)
     const first = nrSegs().find(s => s.kind === 'clip');
-    seek(first ? first.placed.start : 0, true);
+    seek(first ? first.placed.start : total(), true);
   }
   requestAnimationFrame(() => VP.fitCanvas());
   NR.scene = 'footage'; nrPaintScenes();
@@ -152,6 +151,10 @@ const nrCamLabel = () => { const t = NR.cam && NR.cam.getVideoTracks()[0]; retur
 async function nrScene(sc) {
   if (!NR.open || NR.state === 'listen') return;
   if (sc !== 'footage' && !NR.cam) { await nrOpenCam(); if (!NR.cam || !NR.open) return nrPaintScenes(); }
+  if (nrAtEnd()) {                                       // past the end the camera is the picture: 2 turns it on, nothing else to choose
+    if (NR.state === 'rec' && NR.take && NR.take.wall) nrCamRecord(NR.take);
+    nrPaintScenes(); return nrPaint(true);
+  }
   if (sc === NR.scene) return nrPaintScenes();
   NR.scene = sc;
   const take = NR.take;
@@ -163,23 +166,35 @@ async function nrScene(sc) {
   }
   nrPaintScenes();
 }
+// Past the end of the vlog there is no footage: what he says there makes the vlog longer, and the picture is
+// his camera (black without one), whatever the scene. True once a take has run past the end, and before one
+// while the playhead waits at the end.
+const nrAtEnd = () => NR.open && !!P && NR.state !== 'listen' && (NR.take ? !!NR.take.past : T >= total() - 0.3 && nrTarget().b == null);
 function nrPaintScenes() {
   const host = $('#voScenes'); if (!host) return;
-  host.innerHTML = NR_SCENES.map(([k, label, tip], i) => `<button data-sc="${k}" class="${NR.scene === k ? 'on' : ''}" title="${tip} (${i + 1})"><kbd>${i + 1}</kbd>${label}</button>`).join('');
-  const v = $('#voCam'), show = NR.open && !!NR.cam && NR.scene !== 'footage' && NR.state !== 'listen';
-  v.classList.toggle('hidden', !show); v.classList.toggle('corner', NR.scene === 'corner');
+  const end = nrAtEnd(), on = end ? (NR.cam ? 'me' : '') : NR.scene;
+  host.innerHTML = NR_SCENES.map(([k, label, tip], i) => `<button data-sc="${k}" class="${on === k ? 'on' : ''}" ${end && k !== 'me' ? 'disabled' : ''} title="${end && k !== 'me' ? 'Past the end of the vlog there is no footage' : tip} (${i + 1})"><kbd>${i + 1}</kbd>${label}</button>`).join('');
+  const v = $('#voCam'), show = NR.open && NR.state !== 'listen' && (end || (!!NR.cam && NR.scene !== 'footage'));
+  v.classList.toggle('hidden', !show); v.classList.toggle('corner', !end && NR.scene === 'corner');
 }
 // the camera's own recorder for a take: picture + the same microphone (the server lines the two files up by their sound)
 function nrCamRecord(take) {
   if (take.camRec || !NR.cam || !NR.stream || take.cancelled) return;
   let rec;
-  try { rec = new MediaRecorder(new MediaStream([...NR.cam.getVideoTracks(), ...NR.stream.getAudioTracks()]), { mimeType: take.camMime || undefined, videoBitsPerSecond: 8_000_000 }); }
+  try { rec = new MediaRecorder(new MediaStream([...NR.cam.getVideoTracks(), ...NR.stream.getAudioTracks()]), { mimeType: take.camMime || undefined, videoBitsPerSecond: 12_000_000, audioBitsPerSecond: 192_000 }); }
   catch (e) { console.warn('camera recorder', e); return; }
   take.camRec = rec; take.cseq = 0;
   take.camDone = new Promise(res => { rec.onstop = res; });
+  take.camUp = new Promise(res => { rec.onstart = () => { take.camWall = performance.now(); nrCamSync(take); res(); }; });
   rec.ondataavailable = e => { if (!e.data.size || take.cancelled) return; const seq = take.cseq++; take.queue = take.queue.then(() => nrChunk(take, seq, e.data, 0, 'pip')); };
-  rec.onstart = () => { const d = +((performance.now() - take.wall) / 1000).toFixed(3); take.queue = take.queue.then(() => api('POST', `/api/projects/${take.proj}/record/${take.session}/sync`, { offset: d }).catch(() => { })); };
   rec.start(500);
+}
+// how long after the microphone's recorder the camera's started (negative: before it), once both run
+function nrCamSync(take) {
+  if (take.synced || !take.wall || !take.camWall) return;
+  take.synced = true;
+  const d = +((take.camWall - take.wall) / 1000).toFixed(3);
+  take.queue = take.queue.then(() => api('POST', `/api/projects/${take.proj}/record/${take.session}/sync`, { offset: d }).catch(() => { }));
 }
 
 // ------------------------------------------------------------------ microphone + meter
@@ -286,16 +301,27 @@ function nrBeep() {
 }
 // Record a take over `tgt` ({a, b | null}: from a, to b or until stopped). `replaces` = the file of the take
 // this one redoes (the server removes it in the same commit).
-async function nrRecord(tgt = nrTarget(), replaces = '') {
-  if (!NR.open || (NR.state !== 'idle' && NR.state !== 'listen')) return;
+async function nrRecord(tgt = null, replaces = '') {
+  if (!NR.open || NR.wait || (NR.state !== 'idle' && NR.state !== 'listen')) return;
   nrStopListen();
   if (!NR.stream) { await nrOpenMic(); if (!NR.stream) return; }
-  const ms = t => Math.round(t * 1000) / 1000, from = ms(tgt.a), until = tgt.b == null ? null : ms(tgt.b);
+  const prev = NR.last;
+  if (prev && prev.past && prev.saved && !prev.settled) {      // the last take is still making the vlog longer: this one starts from the new end
+    NR.wait = true; nrPaint(true);
+    await prev.saved;
+    NR.wait = false; nrPaint(true);
+    if (!NR.open || NR.state !== 'idle') return;
+  }
+  tgt = tgt || nrTarget();
+  const ms = t => Math.round(t * 1000) / 1000, until = tgt.b == null ? null : ms(tgt.b);
+  // where the vlog ends for this take (a redo: where it ended before the take being redone made it longer)
+  const endAt = tgt.end != null ? Math.min(tgt.end, total()) : total();
+  const past = until == null && tgt.a >= endAt - 0.3;          // at the end of the vlog: the take makes it longer
+  const from = past ? endAt : ms(tgt.a);
   if (until != null && until - from < NR_MIN_TAKE) return toast('That stretch is too short to record over');
-  if (from >= total() - 0.3) return toast('The playhead is at the end of the vlog: put it where the narration should start');
   stop(); seek(from, true);
   const mime = pickMime('voiceover');
-  const take = { proj: P.name, at: from, until, key: tgt.key, replaces, mime, seq: 0, bytes: 0, failed: 0, queue: Promise.resolve(), session: null, n: ++NR.n, cancelled: false, marks: 0, scenes: [], shown: false, camMime: pickMime('clip') };
+  const take = { proj: P.name, at: from, until, key: tgt.key, replaces, mime, seq: 0, bytes: 0, failed: 0, queue: Promise.resolve(), session: null, n: ++NR.n, cancelled: false, marks: 0, scenes: [], shown: false, camMime: pickMime('clip'), past, endAt };
   NR.take = take;
   // open the session during the count-in so the take starts the moment the count ends
   const started = api('POST', `/api/projects/${take.proj}/record/start`, { kind: 'voiceover', at: from, mime, mic: nrMicLabel(), punch: true, until, replaces, cam: nrCamLabel(), pip: { name: 'cam', mime: take.camMime, pos: lsGet('kv.recPos', 'br') } })
@@ -310,6 +336,11 @@ async function nrRecord(tgt = nrTarget(), replaces = '') {
   try { await started; } catch (e) { if (NR.take === take) { NR.take = null; NR.state = 'idle'; nrPaint(true); } return toast('Could not start a take: ' + e.message, true); }
   if (!take.cancelled && !NR.stream) nrCancel();        // the microphone went away meanwhile
   if (take.cancelled) return drop();
+  if (NR.cam) {       // the camera's recorder first, so his picture is there from the take's first word
+    nrCamRecord(take);
+    if (take.camUp) await Promise.race([take.camUp, new Promise(r => setTimeout(r, 1500))]);
+    if (take.cancelled) return drop();
+  }
   const rec = new MediaRecorder(new MediaStream(NR.stream.getAudioTracks()), { mimeType: mime || undefined, audioBitsPerSecond: 192_000 });
   take.rec = rec;
   rec.ondataavailable = e => { if (!e.data.size || take.cancelled) return; const seq = take.seq++; take.queue = take.queue.then(() => nrChunk(take, seq, e.data)); };
@@ -319,10 +350,10 @@ async function nrRecord(tgt = nrTarget(), replaces = '') {
     take.wall = performance.now();
     take.scenes = [[0, NR.scene]]; take.shown = NR.scene !== 'footage';
     if (take.shown) take.queue = take.queue.then(() => api('POST', `/api/projects/${take.proj}/record/${take.session}/scene`, { t: 0, scene: NR.scene }).catch(() => { }));
-    nrCamRecord(take);
+    nrCamRecord(take); nrCamSync(take);
     LIVE.noVoice = LIVE.duck = true;      // the narration already there stays silent, clip sound ducks as it will in the mix
-    seek(take.at, true); play();
-    NR.state = 'rec'; nrPaint(true);
+    seek(take.at, true); if (!take.past) play();          // (at the end there is nothing to play: the clock is the take's own)
+    NR.state = 'rec'; nrPaintScenes(); nrPaint(true);
   };
   rec.start(500);
 }
@@ -353,7 +384,7 @@ function nrStop(atEnd = false) {
   if (atEnd) setTimeout(halt, NR_TAIL * 1000); else halt();
   stop();
   if (atEnd) seek(take.until, true);
-  take.end = T;
+  take.end = take.past ? take.at + (performance.now() - take.wall) / 1000 : T;
   LIVE.noVoice = LIVE.duck = false;
   NR.take = null; NR.state = 'idle';
   NR.saving++; NR.last = take;
@@ -384,17 +415,19 @@ async function nrFinish(take) {
       return;
     }
     const r = await api('POST', `/api/projects/${take.proj}/record/${take.session}/finish`);
-    take.id = r.id; take.file = r.added; take.punched = r.punched;
-    const lay = (r.project.voiceovers || []).find(v => v.id === r.id); take.dur = lay ? lay.duration : take.secs;
-    const rep = (r.punched && r.punched.seconds > 0.05 ? ` · replaced ${fmt(r.punched.seconds)} of earlier narration` : '') + (r.cuts ? ` · ${r.cuts} cut${r.cuts > 1 ? 's' : ''} to you` : '');
+    take.id = r.id; take.file = r.take || r.added; take.punched = r.punched; take.grew = r.grew || 0;
+    const lay = (r.project.voiceovers || []).find(v => v.id === r.id);
+    if (r.span) { take.at = r.span[0]; take.dur = r.span[1] - r.span[0]; } else take.dur = lay ? lay.duration : take.secs;
+    const rep = (r.punched && r.punched.seconds > 0.05 ? ` · replaced ${fmt(r.punched.seconds)} of earlier narration` : '') + (r.cuts ? ` · ${r.cuts} cut${r.cuts > 1 ? 's' : ''} to you` : '') + (take.grew ? ` · the vlog is ${fmt(take.grew)} longer` : '');
     take.cuts = r.cuts || 0;
     if (!NR.open) toast(`${take.replaces ? 'Take redone' : 'Take saved'} · ${fmt(take.dur)} at ${fmt(take.at)}${rep}`);   // open: the strip says it (#voLast)
     nrApply(r.project);
+    if (take.grew && NR.open && !nrBusy() && P && P.name === take.proj) seek(take.at + take.dur, true);   // the playhead waits at the new end
   } catch (e) {
     take.failed = true;
     toast(`The take could not be saved: ${e.message}. It is kept on disk: use Recover`, true);
     if (typeof checkRecoverable === 'function') checkRecoverable();
-  } finally { NR.saving = Math.max(0, NR.saving - 1); take.settle(); nrPaint(true); }
+  } finally { NR.saving = Math.max(0, NR.saving - 1); take.settled = true; take.settle(); nrPaint(true); }
 }
 // a new project from the server: applied at once unless a take is in progress (that would make the player stutter)
 function nrApply(p) {
@@ -418,15 +451,17 @@ async function nrRedo() {
   if (nrBusy()) {
     const k = NR.take; if (!k) return;
     nrCancel();
-    return nrRecord({ key: k.key, a: k.at, b: k.until }, k.replaces);
+    return nrRecord({ key: k.key, a: k.at, b: k.until, end: k.endAt }, k.replaces);
   }
   const k = NR.last; if (!k) return toast('No take to redo yet: N records one');
   nrStopListen();
   await k.saved;                                       // its file name comes with the save
   if (NR.last !== k || k.failed || nrBusy()) return;
-  const alive = k.file && (P.voiceovers || []).some(v => v.file === k.file);
-  nrRecord({ key: k.key, a: k.at, b: k.until }, alive ? k.file : '');
+  const alive = nrAlive(k);
+  nrRecord({ key: k.key, a: k.at, b: k.until, end: alive && k.grew ? k.at + k.dur - k.grew : null }, alive ? k.file : '');
 }
+// what a take made is still in the vlog: its narration, or the stretch it added to the end
+const nrAlive = k => !!(k && k.file && P && ((P.voiceovers || []).some(v => v.file === k.file) || (P.videos || []).some(b => b.take === k.file) || P.timeline.some(s => s.take === k.file)));
 // L: listen back to the last take (its stretch of the vlog, with the narration)
 async function nrListen() {
   if (NR.state === 'listen') return nrStopListen();
@@ -451,36 +486,44 @@ function nrTick() {
   if (!NR.open) return;
   if (!P || P.name !== NR.proj) return closeNarrate();          // another vlog was opened
   if (NR.state === 'rec' && NR.take.until != null && T >= NR.take.until - 0.005) nrStop(true);      // the end of its stretch
-  else if (NR.state === 'rec' && !playing) nrStop();                                              // the end of the vlog
+  else if (NR.state === 'rec' && !playing && !NR.take.past) {
+    if (NR.take.until == null && T >= total() - 0.05) nrPast(NR.take);      // the end of the vlog: he talks on, the vlog gets longer
+    else nrStop();
+  } else if (NR.state === 'rec' && playing && !NR.take.past && NR.take.until == null && T >= NR.take.endAt - 0.01) nrPast(NR.take);   // (a redo: the old take's end)
   if (NR.state === 'listen' && (!playing || T >= NR.listenEnd - 0.02)) nrStopListen();
   if (NR.pendingP && !nrBusy()) nrApply(NR.pendingP);
   nrMeterTick();
   nrPaint(false);
   NR.raf = requestAnimationFrame(nrTick);
 }
+function nrPast(take) { take.past = true; stop(); nrPaintScenes(); nrPaint(true); }
 const nrSpan = t => `${fmt(t.a)} → ${fmt(t.b)}`;
 function nrPaint(force) {
   if (!NR.open || !P) return;
   const list = nrTargets(), tgt = nrTarget(list), busy = nrBusy(), take = NR.take, L = locate(T);
-  const key = [NR.state, NR.saving, NR.pickSig, tgt.key, NR.state === 'idle' && tgt.b == null ? Math.round(T * 10) : '', P.yaml && P.yaml.length, nrVoices().length,
+  const end = nrAtEnd();
+  const key = [NR.state, NR.saving, NR.wait, end, !!NR.cam, NR.pickSig, tgt.key, NR.state === 'idle' && tgt.b == null ? Math.round(T * 10) : '', P.yaml && P.yaml.length, nrVoices().length,
     L && L.seg.id, NR.last && [NR.last.id, NR.last.failed, NR.last.dur].join(), take && take.marks, lsGet('kv.narrNote', '1')].join('|');
   if (force || key !== NR.key) {
     NR.key = key;
     document.body.classList.toggle('vo-rec', busy);
     $('#voBar').dataset.state = NR.state;
+    if (end !== NR.wasEnd) { NR.wasEnd = end; nrPaintScenes(); }
+    const pic = NR.cam ? 'the picture is you' : 'voice only, on black · <kbd>2</kbd> shows you';
     // what is going on
     const st = $('#voState'), sub = $('#voSub');
     if (NR.state === 'rec') {
       st.innerHTML = `REC <span id="voClock">0:00.0</span>`;
-      sub.innerHTML = (take.until != null ? `stops by itself at <b>${fmt(take.until)}</b>` : '<kbd>Space</kbd> stops') + ` · <kbd>⇧N</kbd> starts over${take.marks ? ` · ◆ ${take.marks}` : ''}`;
+      sub.innerHTML = (take.until != null ? `stops by itself at <b>${fmt(take.until)}</b>` : (take.past ? `past the end: the vlog gets longer · ${pic} · ` : '') + '<kbd>Space</kbd> stops') + ` · <kbd>⇧N</kbd> starts over${take.marks ? ` · ◆ ${take.marks}` : ''}`;
     } else if (NR.state === 'count' || NR.state === 'starting') {
       st.textContent = 'Get ready…'; sub.innerHTML = `from <b>${fmt(take.at)}</b> · <kbd>Space</kbd> cancels`;
     } else if (NR.state === 'listen') { st.textContent = 'Listening'; sub.textContent = 'any key stops'; }
     else {
-      st.textContent = 'Record';
+      st.textContent = NR.wait ? 'Saving…' : 'Record';
       const over = tgt.b != null ? nrCovered(tgt.a, tgt.b) : 0;
       const on = tgt.b == null && nrVoices().some(v => T >= v.at - 1e-3 && T < v.at + v.duration - 0.05);
       sub.innerHTML = (tgt.b != null ? `from <b>${fmt(tgt.a)}</b>, stops by itself at <b>${fmt(tgt.b)}</b>${over > 0.05 ? ` · replaces ${fmt(over)} of narration` : ''}`
+        : end ? `from the end of the vlog: it gets longer as you talk · ${pic}`
         : `from <b>${fmt(T)}</b> until you stop${on ? ' · replaces the narration here as you go' : ''}`) + (NR.saving ? ' · <i>saving…</i>' : '');
     }
     $('#voGo').title = busy ? 'End the take (Space)' : 'Record (N)';
@@ -494,9 +537,9 @@ function nrPaint(force) {
     }
     // the last take
     const k = NR.last, lt = $('#voLast');
-    const gone = k && k.file && !(P.voiceovers || []).some(v => v.file === k.file);
+    const gone = k && k.file && !nrAlive(k);
     lt.innerHTML = !k ? '' : `Take ${k.n} · ${fmt(k.at)} – ${fmt(k.id ? k.at + (k.dur || 0) : k.end || k.at)} ` + (k.failed ? '<em class="bad">not saved · Recover</em>' : !k.id ? '<em>saving…</em>'
-      : gone ? '<em>undone</em>' : k.punched && k.punched.seconds > 0.05 ? `<em class="ok">✓ replaced ${fmt(k.punched.seconds)}</em>` : '<em class="ok">✓</em>');
+      : gone ? '<em>undone</em>' : k.grew ? `<em class="ok">✓ the vlog is ${fmt(k.grew)} longer</em>` : k.punched && k.punched.seconds > 0.05 ? `<em class="ok">✓ replaced ${fmt(k.punched.seconds)}</em>` : '<em class="ok">✓</em>');
     lt.classList.toggle('hidden', !k);
     $('#voRedo').disabled = busy ? NR.state !== 'rec' : !k || !!k.failed;
     $('#voRedo').textContent = busy ? '↺ Start over' : '↺ Redo';
