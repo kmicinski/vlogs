@@ -1038,7 +1038,6 @@ function updateCtx() {
   const bl = bOf(selB), blUnder = !!bl && T > bl.at + 0.1 && T < bl.end - 0.1;
   $('[data-act=split]').disabled = LINKED() ? !(overClip || lyr) : (!overClip && !voUnderPlayhead() && !blUnder);
   $('[data-act=split]').title = LINKED() ? 'Split everything under the playhead: the clip, the narration and sounds, the videos over the video (S)' : voUnderPlayhead() ? 'Split the selected sound at the playhead' : blUnder ? 'Split the selected video at the playhead' : 'Split the clip at the playhead';
-  for (const a of ['title', 'markIn', 'markOut']) $(`[data-act=${a}]`).disabled = !P.timeline.length;
 }
 
 // ---- in / out marks, in timeline time: I / O set them, ⌫ cuts that part out, K keeps only it
@@ -1411,15 +1410,12 @@ const ctxActions = {
     if ($('[data-act=split]').disabled) return toast('Put the playhead inside a clip (or select a sound it is inside) to split it'); guard(async () => { setProject(await api('POST', `/api/projects/${P.name}/split`, { time: T })); });
   },
   linked: () => { lsSet('kv.linked', LINKED() ? '0' : '1'); paintLinked(); updateCtx(); toast(LINKED() ? 'Split, Cut out and Delete now go through every track' : 'Split, Cut out and Delete now touch one track at a time'); },
-  markIn: () => setMark('in', T),
-  markOut: () => setMark('out', T),
   keepRange: () => keepRange(),
   cutRange: () => cutRange(),
   clearRange: () => clearMarks(),
   title: () => titleAt(T),
   trimStart: () => { const L = locate(T); if (L && L.seg.kind === 'clip') patchSeg(L.seg.id, { in: L.seg.placed.src_in + L.off * (L.seg.speed || 1) }).then(() => seek(L.seg.placed.start, true)); },
   trimEnd: () => { const L = locate(T); if (L && L.seg.kind === 'clip') patchSeg(L.seg.id, { out: L.seg.placed.src_in + L.off * (L.seg.speed || 1) }); },
-  addTitle: () => addTitleSheet(),
   record: () => openRecorder('clip'),
   music: () => { selMusic = true; SELS.clear(); sel = selB = selVo = selSting = selImg = null; renderInspector(); renderTimeline(); if (!(P.music && P.music.file)) pickMusic(); },
   musicMenu: () => musicMenu($('[data-act=musicMenu]')),
@@ -1432,14 +1428,6 @@ function titleAt(t) {
     ${field('Seconds on screen', '<input id="m_d" type="number" value="2.5" step="0.5" min="0.5">')}
     <div class="foot"><button class="pill" data-close>Cancel</button><button class="pill primary" id="s_ok">Insert</button></div>`);
   $('#s_ok').onclick = () => guard(async () => { setProject(await api('POST', `/api/projects/${P.name}/title-at`, { time: t, text: $('#m_t').value || 'Title', subtitle: $('#m_s').value, duration: +$('#m_d').value })); closeSheet(); });
-}
-function addTitleSheet() {
-  sheet(`<h2>Add a title card</h2>
-    ${field('Title', '<input id="m_t" type="text" placeholder="Lunch">')}${field('Subtitle', '<input id="m_s" type="text" placeholder="optional">')}
-    ${field('Seconds on screen', '<input id="m_d" type="number" value="3" step="0.5" min="0.5">')}
-    ${field('Place', `<select id="m_at"><option value="">at the end</option><option value="0">at the beginning</option>${sel ? '<option value="after" selected>after the selected segment</option>' : ''}</select>`)}
-    <div class="foot"><button class="pill" data-close>Cancel</button><button class="pill primary" id="s_ok">Add</button></div>`);
-  $('#s_ok').onclick = () => guard(async () => { let at = $('#m_at').value; at = at === 'after' ? P.timeline.findIndex(s => s.id === sel) + 1 : at === '' ? null : +at; const p = await api('POST', `/api/projects/${P.name}/segments`, { kind: 'title', text: $('#m_t').value || 'Title', subtitle: $('#m_s').value, duration: +$('#m_d').value, at }); setProject(p); closeSheet(); const ns = at == null ? p.timeline[p.timeline.length - 1] : p.timeline[at]; if (ns) { select(ns.id); seek(ns.placed.start, true); } });
 }
 async function pickMusic() { await guard(async () => { const r = await pickPaths('music'); if (r.paths[0]) await patchProject({ music: { file: r.paths[0] } }); }); }
 
@@ -1769,22 +1757,19 @@ function renderMusicInspector(el, close) {
 }
 
 // ================================================================== add menu / library
-$('#pickBtn').onclick = () => openPicker();
+// One menu for everything that goes *into* the vlog. Recording has its own two buttons (● Voiceover, ⏺ Camera),
+// music its own menu next to the timeline; nothing is offered in two places.
 $('#addBtn').onclick = e => popover(e.currentTarget, [
   { label: "Pick the day's clips…", k: 'P', fn: () => openPicker() },
   { label: "This week's footage → first pass…", fn: () => openPicker({}) },
-  { label: 'Put clips in shooting order', fn: () => guard(async () => { const r = await api('POST', `/api/projects/${P.name}/sort`); setProject(r); toast(r.moved ? 'Clips are in the order they were shot (⌘Z undoes)' : 'Already in shooting order'); }) },
   { label: 'From Immich (any clip)…', fn: () => openLibrary('immich') },
   { label: 'From files…', fn: () => openLibrary('files') },
-  { label: 'Record camera…', k: 'R', fn: () => openRecorder('clip') },
-  { label: 'Record screen (+ camera)…', fn: () => openRecorder('screen') },
-  { label: 'Record voiceover…', k: 'N', fn: () => openNarrate() },
   '-',
-  { label: 'Title card', fn: addTitleSheet },
+  { label: 'Title card at the playhead…', k: 'T', fn: () => titleAt(T) },
   { label: 'Picture over the video…', k: '⌘V pastes', fn: () => pickImages() },
   { label: 'Masthead card', fn: () => guard(async () => { const at = sel ? P.timeline.findIndex(s => s.id === sel) + 1 : null; const p = await api('POST', `/api/projects/${P.name}/segments`, { kind: 'masthead', at }); setProject(p); const ns = at == null ? p.timeline[p.timeline.length - 1] : p.timeline[at]; if (ns) { select(ns.id); seek(ns.placed.start, true); } }) },
   '-',
-  ...musicItems(),
+  { label: 'Put clips in shooting order', fn: () => guard(async () => { const r = await api('POST', `/api/projects/${P.name}/sort`); setProject(r); toast(r.moved ? 'Clips are in the order they were shot (⌘Z undoes)' : 'Already in shooting order'); }) },
 ]);
 // Music goes over clips as cues anchored to them (the orange lane). The default is to continue the intro
 // song where it last stopped; "Other music here…" opens a sheet to pick a song and where in it to begin.
@@ -2524,7 +2509,7 @@ function trimKey(e) {
 // ================================================================== jobs / render / export
 function watchJob(j, onDone) {
   job = j; const bar = $('#jobBar'); bar.classList.remove('hidden'); $('#doneBar').classList.add('hidden');
-  $('#renderPreviewBtn').disabled = $('#exportBtn').disabled = true; clearInterval(pollTimer);
+  $('#exportBtn').disabled = true; clearInterval(pollTimer);
   const label = { preview: 'Rendering preview', render: 'Exporting', import: 'Importing', firstpass: 'First pass' }[j.kind] || j.kind;
   const t0 = Date.now();
   pollTimer = setInterval(async () => {
@@ -2533,7 +2518,7 @@ function watchJob(j, onDone) {
     $('#jobBar .fill').style.width = `${pct}%`;
     $('#jobBar .msg').textContent = `${label} · ${pct}%${eta != null && eta > 1 ? ` · about ${eta}s left` : ''}${j.message ? ' · ' + j.message : ''}`;
     if (j.status !== 'running') {
-      clearInterval(pollTimer); job = null; bar.classList.add('hidden'); $('#renderPreviewBtn').disabled = $('#exportBtn').disabled = false;
+      clearInterval(pollTimer); job = null; bar.classList.add('hidden'); $('#exportBtn').disabled = false;
       if (j.status === 'error') toast(`${label} failed: ${j.error.split('\n').slice(-2).join(' ')}`, true);
       else if (j.status === 'cancelled') toast('Cancelled');
       else { if (j.kind !== 'firstpass') (j.warnings || []).forEach(w => toast(w, true)); if (onDone) await onDone(j); }   // a first pass shows its warnings in its result
@@ -2547,7 +2532,6 @@ function startRender(kind) {
   if (job && job.kind === kind && job.status === 'running') return toast(kind === 'render' ? 'Already exporting — it carries on' : 'Already rendering');
   guard(async () => { const j = await api('POST', `/api/projects/${P.name}/${kind}`); watchJob(j, jobDone(kind, T)); });
 }
-$('#renderPreviewBtn').onclick = () => startRender('preview');
 const PRESETS = [
   { label: 'Share · 1080p H.264', desc: 'iMessage / AirDrop friendly', output: { resolution: 1080, codec: 'h264', quality: 'high' } },
   { label: 'Small · 720p H.264', desc: 'smaller file', output: { resolution: 720, codec: 'h264', quality: 'medium' } },
@@ -2556,7 +2540,7 @@ const PRESETS = [
 ];
 $('#exportBtn').onclick = e => {
   const cur = P.output;
-  popover(e.currentTarget, PRESETS.map(pr => ({ label: pr.label, k: pr.desc, sel: pr.output.resolution === cur.resolution && pr.output.codec === cur.codec && pr.output.quality === cur.quality, fn: () => guard(async () => { await patchProject({ output: pr.output }); startRender('render'); }) })));
+  popover(e.currentTarget, [{ label: 'Preview render', k: 'half size, quick · ⌘⏎', fn: () => startRender('preview') }, '-', ...PRESETS.map(pr => ({ label: pr.label, k: pr.desc, sel: pr.output.resolution === cur.resolution && pr.output.codec === cur.codec && pr.output.quality === cur.quality, fn: () => guard(async () => { await patchProject({ output: pr.output }); startRender('render'); }) }))]);
 };
 $('#revealBtn').onclick = async () => { if (!P.final) return; if (await isRemote()) downloadUrl(P.final.url, P.final.path.split('/').pop()); else api('POST', '/api/reveal', { path: P.final.path }); };
 $('#openBtn').onclick = async () => { if (!P.final) return; if (await isRemote()) window.open(P.final.url, '_blank'); else api('POST', '/api/open', { path: P.final.path }); };
@@ -2564,13 +2548,13 @@ isRemote().then(r => { if (r) $('#revealBtn').textContent = 'Download'; }).catch
 $('#doneClose').onclick = () => $('#doneBar').classList.add('hidden');
 
 // ================================================================== script / settings / projects / help
-$('#scriptBtn').onclick = () => {
+function openScript() {
   sheet(`<h2>Script <span class="muted" style="font-weight:400;font-size:12px">project.yaml · ⌘⏎ to apply</span></h2><textarea id="script" spellcheck="false">${esc(P.yaml)}</textarea>
     <div class="foot"><button class="link muted" id="showCmd">ffmpeg command</button><span class="spacer"></span><button class="pill" data-close>Cancel</button><button class="pill primary" id="s_ok">Apply</button></div>`, { wide: true });
   $('#s_ok').onclick = () => guard(async () => { setProject(await api('PUT', `/api/projects/${P.name}/yaml`, { yaml: $('#script').value })); closeSheet(); toast('Applied'); });
   $('#script').onkeydown = e => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); $('#s_ok').click(); } if (e.key === 'Tab') { e.preventDefault(); document.execCommand('insertText', false, '  '); } };
   $('#showCmd').onclick = () => guard(async () => { const r = await api('GET', `/api/projects/${P.name}/command`); sheet(`<h2>ffmpeg command</h2><pre>${esc(r.command)}</pre><div class="foot"><button class="pill" data-close>Close</button></div>`, { wide: true }); });
-};
+}
 $('#gearBtn').onclick = () => openSettings('vlog');
 async function openSettings(tab) {
   const s = await api('GET', '/api/settings');
@@ -2622,7 +2606,7 @@ $('#projBtn').onclick = async e => {
   const today = todayIso();
   popover(anchor, [...list.slice(0, 12).map(p => ({ label: `${p.name}${p.title && p.title !== p.name ? ' · ' + p.title : ''}`, k: p.rendered ? 'exported' : `${p.segments} seg`, sel: P && p.name === P.name, fn: () => openProject(p.name) })), '-',
     ...(P ? [{ label: 'Rename this vlog…', k: 'title · date', fn: renameSheet }, { label: 'Move this vlog to today', k: today, disabled: P.date === today && (P.name === today || !isIsoDate(P.name)), fn: moveToToday }, '-'] : []),
-    { label: 'New vlog…', k: '⌘N', fn: newProjectSheet }]);
+    { label: 'New vlog…', k: '⌘N', fn: newProjectSheet }, ...(P ? ['-', { label: 'Edit the script…', k: 'project.yaml', fn: openScript }] : [])]);
 };
 const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const isIsoDate = s => /^\d{4}-\d{2}-\d{2}$/.test(s || '');

@@ -160,6 +160,46 @@ to split"; editing narration and video separately "sucks compared to Premiere").
   repeated), `api_check.py` (21: split all, linked delete / cut, undo, lift / drop, layer CRUD), `ui_v2.py` (28,
   Playwright: lane, B, drag up, drag / trim, player in step, S, ⌫, One track, inspector).
 
+**Scenes in the voice recorder (2026-12-02).** While narrating Kris can cut to himself: the strip's `#voScenes`
+buttons / keys **1 Footage** (the status quo), **2 Me** (the camera fills the picture), **3 Me in the corner** (a
+framed camera over the footage), switched any time, also mid-take. narrate.js: the camera opens the first time a scene
+needs it (`nrOpenCam`, then with the strip while `kv.narrCam` is on; ⋯ "Turn the camera off"), is shown live as the
+vlog will show it (`#voCam`), and is recorded by its own MediaRecorder with the same microphone as the session's
+second stream (`record/start {pip: {name: cam}}`, `chunk?track=pip`, `record/{id}/sync {offset}`); each switch is
+`POST record/{id}/scene {t, scene}` (kept in the manifest: a recovered take keeps its cuts). `finalize_recording`:
+when a scene showed him the stream becomes `clips/REC_<id>-cam.*` and each such stretch a V2 layer (`take` = the
+narration file, `box` for the corner, sound off: the narration is the sound), lined up with the words by the two
+files' sound (`media.audio_offset`, searched ±0.4 s around the page's own measurement); a take that never showed
+him keeps no camera file. A new take over a stretch replaces his old picture there with his old words
+(`edits.punch_videos`), a redo drops them (`drop_take`). `VideoLayer.box` / `shape` = a framed layer (mask + shadow
+like an inset; inspector *Where*; `PATCH videos/{id} {layout: "full" | "corner:br"}`). Test: scratchpad
+`v2/t/ui_scenes.py` (18, fake camera + mic).
+
+**A camera that records on its own, paired by sound (2026-12-02, the first facilities).** Kris wants a much better
+camera than the webcam for his picture; it cannot stream into the browser, so it rolls separately and its file is
+paired afterwards. `pairing.py`: `match(take, cam)` = a coarse search of the whole camera file on loudness envelopes
+(200 values / s, cached `cache/<file>.env.npy`; accepted on peak height ≥ 8 sd and likeness ≥ 0.15 — measured: true
+matches 14–48 sd, other takes ~4) then the exact offset from the waveforms (phase-weighted cross-correlation, at the
+start and the end → the clocks' drift as `rate`). No clap is needed (speech is enough; simulated other mic + echo +
+noise + 40 ppm drift: within 1 ms; a far noisy mic with the camera started mid-take still matches). `find(p, cam)` =
+every in-use take recorded here (`REC_*` on V1, as an inset, on V2) the file also recorded; `apply` swaps the picture
+(V1 clip: sound unlinked to A2 first so the app's microphone keeps speaking, then `src`/in/out through lag + rate;
+V2 layer / inset likewise; `cam`/`lens` cleared; a piece keeps speed 1 unless drift inside it would show; the
+import's untrimmed whole-file clip leaves the timeline). Flow: the file is imported like any clip → `pair_check`
+(an `ON_LAND` hook, slow lane) → `cache/pairs.json` → project JSON `pairs` → the editor's one bar `#pairBar`
+"X also recorded 2 takes you made here · Use its picture / Not now" → `POST /api/projects/{name}/pair {src}` (one
+undo step; `{dismiss: true}`; `GET …/pair?src=` lists matches). CLI `vlog pair PROJ FILE [--dry-run]`. Not built
+yet: pairing a scene take recorded with no webcam at all, re-pairing after more takes are made, multi-camera.
+Test: `v2/t/ui_pair.py` (10). When he says "use the Sony's footage for my talking bits" → `vlog pair PROJ file`.
+
+**One home for each action (2026-12-02).** Kris: the UI "has gotten out of control"; "no slop". The header is
++ Add · ● Voiceover · Export · ⚙; the toolbar is play · ✂ Split · ⛓ All tracks · (marked-range chip) · ⏺ Camera ·
+♫ Music · zoom · ?. Removed as duplicates: Pick clips (it is + Add's first item, key P), Script (project menu:
+"Edit the script…"), Render preview (first item of Export, ⌘⏎), Mark in / Mark out (keys I / O, ⇧-drag on the ruler),
+Title here and + Title (+ Add ▸ "Title card at the playhead…", key T), the record and music items inside + Add.
+**Do not add a second entry point for something that has one, and do not add a button for something a key or an
+existing menu does**; a new feature gets one place.
+
 Timeline edits in output time live in `edits.py` (`split_segment`, `insert_index_at`, `title_at`,
 `cut_range`, `keep_range`, `set_in`): they keep overlays on their frames and move voiceovers with
 their pictures. Server: `POST /split` `/cut` `/keep`; `POST /segments` takes `in`/`out` and

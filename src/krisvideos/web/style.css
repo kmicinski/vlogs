@@ -790,3 +790,4 @@ body.vo-rec #v2Lane { pointer-events: none; }
 #canvas video#voCam.corner { inset: auto 4% 7% auto; width: 30%; height: auto; aspect-ratio: 16 / 9; border-radius: 10px; box-shadow: 0 4px 18px rgba(0,0,0,.4); }
 #canvas video.lyrv.boxed { inset: auto; transform: translate(-50%, -50%); object-fit: cover; box-shadow: 0 4px 18px rgba(0,0,0,.35); }
 #pairBar { background: #eef4ff; } #pairBar .msg { font-weight: 500; }
+#voScenes button.on kbd { background: transparent; color: inherit; opacity: .55; }
