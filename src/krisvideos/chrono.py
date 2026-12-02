@@ -237,6 +237,9 @@ def _project_keys(folder: Path) -> set:
     for v in data.get("voiceovers") or []:
         if v.get("kind") == "clip" and v.get("file"):
             refs.add(str(v["file"]))
+    for b in data.get("videos") or []:          # videos over the video (V2)
+        if isinstance(b, dict) and (b.get("clip") or b.get("file")):
+            refs.add(str(b.get("clip") or b.get("file")))
     srcs = read_sources(folder)
     keys = set()
     for rel in refs:

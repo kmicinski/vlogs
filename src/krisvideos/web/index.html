@@ -31,6 +31,8 @@
         <video id="vB" playsinline preload="auto" class="hidden"></video>
         <div id="cardA" class="tcard hidden"><div class="bg"></div><div class="pic"></div><div class="k"></div><div class="rule"></div><div class="t"></div><div class="s"></div></div>
         <div id="cardB" class="tcard hidden"><div class="bg"></div><div class="pic"></div><div class="k"></div><div class="rule"></div><div class="t"></div><div class="s"></div></div>
+        <video id="vL0" class="lyrv hidden" playsinline preload="auto" muted></video>
+        <video id="vL1" class="lyrv hidden" playsinline preload="auto" muted></video>
         <div id="pipBox" class="pipbox hidden" title="Drag to move the inset; drag a corner to resize"><video id="vP" playsinline preload="auto" muted></video><i class="rz tl" data-c="tl"></i><i class="rz tr" data-c="tr"></i><i class="rz bl" data-c="bl"></i><i class="rz br" data-c="br"></i></div>
         <div id="capLayer"></div>
         <div id="creditLayer"></div>
@@ -71,6 +73,7 @@
         <button class="link" data-act="markIn" title="Mark the start of a part at the playhead (I)">Mark in <kbd>I</kbd></button>
         <button class="link" data-act="markOut" title="Mark the end of a part at the playhead (O)">Mark out <kbd>O</kbd></button>
         <button class="link" data-act="split" title="Split the clip at the playhead (S)">✂ Split <kbd>S</kbd></button>
+        <button class="link" data-act="linked" id="linkedBtn"></button>
         <button class="link" data-act="title" title="Cut to a title card at the playhead (T)">Title here</button>
         <span id="rangeChip" class="hidden"><span id="rangeLbl"></span><button class="link" data-act="keepRange" title="Trim the clip(s) so only the marked part remains (K)">Keep <kbd>K</kbd></button><button class="link danger" data-act="cutRange" title="Remove the marked part and close the gap (⌫)">Cut out <kbd>⌫</kbd></button><button class="link muted" data-act="clearRange" title="Clear the marks (esc)">✕</button></span>
         <span class="ctxright">
@@ -85,6 +88,7 @@
         <div id="tlInner">
           <div id="ruler"></div>
           <div id="imgLane"></div>
+          <div id="v2Lane"></div>
           <div id="track"><div id="tlEmpty" class="hidden">Add your first clips with <b>+ Add</b> above, or press <b>R</b> to record.</div></div>
           <div id="atrack"></div>
           <div id="lanes"></div>

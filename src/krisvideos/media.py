@@ -298,6 +298,9 @@ def prepare_missing(p: Project) -> int:
         for rel in (getattr(s, "src", None), getattr(getattr(s, "pip", None), "src", None)):
             if rel and rel not in rels:
                 rels.append(rel)
+    for b in getattr(p, "videos", []):
+        if b.file not in rels:
+            rels.append(b.file)
     if p.clips_dir.exists():
         for f in sorted(p.clips_dir.iterdir()):
             if is_video(f) and f"clips/{f.name}" not in rels:

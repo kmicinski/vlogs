@@ -314,8 +314,8 @@ def create_app(cfg: Config) -> FastAPI:
         st = p.path.stat()
         parts: list = [st.st_mtime_ns, st.st_size]
         seen = set()
-        for s in p.timeline:
-            for rel in (s.src if s.kind == "clip" else None, s.pip.src if getattr(s, "pip", None) else None):
+        for s in [*p.timeline, *p.videos]:
+            for rel in (getattr(s, "file", None) or (s.src if s.kind == "clip" else None), s.pip.src if getattr(s, "pip", None) else None):
                 if rel and rel not in seen:
                     seen.add(rel)
                     for f in (media.thumb_path(p, rel), media.proxy_path(p, rel), media.gop_path(p, rel)):
@@ -335,11 +335,12 @@ def create_app(cfg: Config) -> FastAPI:
         parts += [bool(h["undo"]), bool(h["redo"])]
         return hashlib.sha1(repr(parts).encode()).hexdigest()[:16]
 
-    def commit(p: Project) -> None:
-        """Save the project, recording the previous text for undo. Pictures over the video and
-        voiceovers follow the frames they were placed over when the clips under them change."""
+    def commit(p: Project, follow: bool = True) -> None:
+        """Save the project, recording the previous text for undo. Pictures and videos over the video and
+        voiceovers follow the frames they were placed over when the clips under them change (`follow=False`:
+        the edit has already put every track where it belongs, e.g. a cut through all of them)."""
         before = p.extra.pop("__before", None)
-        if before is not None and (p.images or p.voiceovers):
+        if follow and before is not None and (p.images or p.voiceovers or p.videos):
             try:
                 edits.follow_content(Project.from_dict(yaml.load(before, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)) or {}, p.folder), p)
             except Exception as e:  # never block an edit on this
@@ -518,6 +519,33 @@ def create_app(cfg: Config) -> FastAPI:
             images.append(m.to_dict() | {"id": m.id, "file": m.file, "at": m.at, "duration": m.duration, "box": list(m.box) if m.box else None,
                                          "fit": m.fit, "fade": m.fade, "missing": not f.exists(), "iw": iw, "ih": ih,
                                          "url": media_url(p, m.file) + f"?v={int(f.stat().st_mtime)}" if f.exists() and not Path(m.file).is_absolute() else None})
+        videos = []
+        vgaps = media.keyframe_gaps(p, [b.file for b in p.videos if p.resolve(b.file).exists()])
+        for b in p.videos:
+            f = p.resolve(b.file)
+            try:
+                binfo = probe(f, p.cache_dir) if f.exists() else None
+            except Exception:
+                binfo = None
+            fdur = binfo.duration if binfo else 0
+            a0 = max(0.0, min(b.src_in, fdur))
+            b0 = fdur if b.src_out is None else max(a0, min(b.src_out, fdur))
+            st = media.media_status(p, b.file)
+            k = render.lens_params(b.lens, b.cam, cfg.lenses)
+            dur = (b0 - a0) / max(0.01, b.speed)
+            videos.append(b.to_dict() | {
+                "id": b.id, "file": b.file, "at": b.at, "in": a0, "out": b0, "speed": b.speed, "volume": b.volume, "fit": b.fit,
+                "fade": b.fade, "duration": dur, "end": b.at + dur, "file_duration": fdur,
+                "media": binfo.to_dict() if binfo else None, "missing": binfo is None,
+                "proxy_url": proxy_url(p, Path(b.file).name) if st["proxy"] else (media_url(p, b.file) if media.browser_playable(binfo) else None),
+                "thumb_url": media_url(p, f"cache/{Path(b.file).name}.thumb.jpg") if st["thumb"] else None,
+                "src_url": media_url(p, b.file) if f.exists() else None,
+                "prep_failed": media.FAILED.get((str(p.folder), b.file)),
+                "smooth_speed": media.smooth_speed(vgaps.get(b.file), layout.fps if layout else 30),
+                "lufs": media.cached_loudness(f, p.cache_dir, b.channel) if binfo else None,
+                "channel_effective": media.effective_channel(f, p.cache_dir, b.channel, compute=False) if binfo else "stereo",
+                "lens_effective": {"k1": k[0], "k2": k[1]} if k else None,
+            })
         clips = []
         for f in sorted(p.clips_dir.glob("*")) if p.clips_dir.exists() else []:
             if not is_video(f):
@@ -530,7 +558,7 @@ def create_app(cfg: Config) -> FastAPI:
             st = media.media_status(p, rel)
             clips.append({
                 "src": rel, "name": f.name, "media": info,
-                "in_timeline": any(s.src == rel or (s.pip is not None and s.pip.src == rel) for s in p.timeline),
+                "in_timeline": any(s.src == rel or (s.pip is not None and s.pip.src == rel) for s in p.timeline) or any(b.file == rel for b in p.videos),
                 "thumb_url": media_url(p, f"cache/{f.name}.thumb.jpg") if st["thumb"] else None,
                 "proxy_url": proxy_url(p, f.name) if st["proxy"] else (media_url(p, rel) if info and media.browser_playable(probe(f, p.cache_dir)) else None),
                 "src_url": media_url(p, rel),
@@ -541,7 +569,7 @@ def create_app(cfg: Config) -> FastAPI:
         return {
             "name": p.name, "title": p.title, "date": p.date, "folder": str(p.folder),
             "output": p.output.__dict__, "style": p.style.__dict__, "music": p.music.__dict__, "audio": p.audio.__dict__,
-            "timeline": segs, "clips": clips, "voiceovers": vos, "stings": stings, "images": images,
+            "timeline": segs, "clips": clips, "voiceovers": vos, "stings": stings, "images": images, "videos": videos,
             "layout": {"width": layout.width, "height": layout.height, "total": layout.total, "fps": layout.fps,
                        "orientation": layout.orientation} if layout else None,
             "preview": {"url": media_url(p, "out/preview.mp4") + f"?v={int(preview.stat().st_mtime)}",
@@ -998,19 +1026,128 @@ def create_app(cfg: Config) -> FastAPI:
         return project_json(p)
 
     @app.delete("/api/projects/{name}/segments/{sid}")
-    def delete_segment(name: str, sid: str):
+    def delete_segment(name: str, sid: str, linked: bool = False):
         p = load(name)
-        p.remove(sid)
-        commit(p)
+        p.index_of(sid)
+        edits.remove_many(p, [sid], linked=linked)
+        commit(p, follow=not linked)
         return project_json(p)
 
     @app.post("/api/projects/{name}/segments/remove")
     def remove_segments(name: str, body: dict):
-        """Delete several segments and/or audio layers (sN / vN ids) in one undo step."""
+        """Delete several segments, audio layers and videos over the video (sN / vN / bN ids) in one undo step.
+        `linked: true`: what lies over a deleted segment on the other tracks goes with it and everything after
+        stays in step (edits.ripple_layers)."""
         p = load(name)
-        n = edits.remove_many(p, list(body.get("ids") or []))
+        linked = bool(body.get("linked"))
+        n0 = len(p.voiceovers) + len(p.videos) + len(p.images)
+        ids = list(body.get("ids") or [])
+        n = edits.remove_many(p, ids, linked=linked)
+        commit(p, follow=not linked)
+        segs = sum(1 for i in ids if i.startswith("s"))
+        also = max(0, n0 - (len(p.voiceovers) + len(p.videos) + len(p.images)) - (n - segs)) if linked else 0
+        return project_json(p) | {"removed": n, "also": also}
+
+    @app.post("/api/projects/{name}/segments/lift")
+    def lift_segments(name: str, body: dict):
+        """Move clips from the main track to the track above (V2): they play over the video one after another
+        from timeline time `at`, the main track closes up. {ids, at} → project + new_ids."""
+        p = load(name)
+        try:
+            made = edits.lift_segments(p, list(body.get("ids") or []), float(parse_time(body.get("at") or 0)))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
         commit(p)
-        return project_json(p) | {"removed": n}
+        return project_json(p) | {"new_ids": [b.id for b in made]}
+
+    # ---- V2: videos over the main track (project.videos)
+    @app.post("/api/projects/{name}/videos")
+    def add_videos(name: str, body: dict):
+        """Put one or more videos over the video from timeline time `at`, one after another:
+        {src, in?, out?, speed?, volume?} or {items: [{src, in?, out?, speed?}]}, at → project + new_ids."""
+        p = load(name)
+        items = [it for it in (body.get("items") or [body]) if it.get("src")]
+        if not items:
+            raise HTTPException(400, "nothing to add")
+        layout = render.compute_layout(p)
+        if not layout.placed:
+            raise HTTPException(400, "put something on the main track first: these play over it")
+        t = max(0.0, float(parse_time(body.get("at") or 0)))
+        made = []
+        for it in items:
+            src = it["src"]
+            if Path(src).expanduser().is_absolute():
+                src = media.import_file(p, Path(src))
+                media.prepare_async(p, src)
+            elif not p.resolve(src).exists():
+                raise HTTPException(400, f"missing {src}")
+            fdur = file_duration(p, src) or 0.0
+            a = max(0.0, parse_time(it.get("in") or 0))
+            o = None if it.get("out") in (None, "") else max(a, parse_time(it["out"]))
+            spd = max(0.01, float(it.get("speed") or 1.0))
+            b = p.add_video(src, t, src_in=round(a, 3), src_out=None if o is None else round(o, 3), speed=spd,
+                            volume=max(0.0, float(it.get("volume") or body.get("volume") or 0.0)))
+            made.append(b)
+            t = round(t + max(0.0, (o if o is not None else fdur) - a) / spd, 3)
+        commit(p)
+        return project_json(p) | {"new_ids": [b.id for b in made], "end": t}
+
+    @app.patch("/api/projects/{name}/videos/{bid}")
+    def patch_video(name: str, bid: str, body: dict):
+        p = load(name)
+        try:
+            b = p.video(bid)
+        except KeyError:
+            raise HTTPException(404, f"no video {bid}")
+        if "at" in body:
+            b.at = round(max(0.0, parse_time(body["at"])), 3)
+        if "in" in body:
+            b.src_in = round(max(0.0, parse_time(body["in"])), 3)
+        if "out" in body:
+            b.src_out = None if body["out"] in (None, "", "end") else round(max(b.src_in + 0.05, parse_time(body["out"])), 3)
+        if body.get("speed"):
+            b.speed = max(0.01, float(body["speed"]))
+        if "volume" in body:
+            b.volume = max(0.0, float(body["volume"] or 0.0))
+            if b.volume > 0 and p.resolve(b.file).exists():
+                media._pool.submit(lambda: media.measure_loudness(p.resolve(b.file), p.cache_dir, b.channel))
+        if "fit" in body:
+            b.fit = "cover" if body["fit"] == "cover" else "contain"
+        if "fade" in body:
+            b.fade = max(0.0, min(5.0, float(body["fade"] or 0.0)))
+        if "note" in body:
+            b.note = str(body["note"])
+        p.videos.sort(key=lambda x: x.at)
+        commit(p)
+        return project_json(p)
+
+    @app.delete("/api/projects/{name}/videos/{bid}")
+    def delete_video(name: str, bid: str):
+        p = load(name)
+        p.videos = [x for x in p.videos if x.id != bid]
+        commit(p)
+        return project_json(p)
+
+    @app.post("/api/projects/{name}/videos/{bid}/split")
+    def split_video_api(name: str, bid: str, body: dict):
+        p = load(name)
+        try:
+            b2 = edits.split_video(p, p.video(bid), float(parse_time(body.get("at", 0))))
+        except (ValueError, KeyError) as e:
+            raise HTTPException(400, str(e))
+        commit(p)
+        return project_json(p) | {"new_id": b2.id}
+
+    @app.post("/api/projects/{name}/videos/{bid}/drop")
+    def drop_video_api(name: str, bid: str):
+        """A video over the video goes into the main track instead, at the time it starts."""
+        p = load(name)
+        try:
+            seg = edits.drop_video(p, bid)
+        except (ValueError, KeyError) as e:
+            raise HTTPException(400, str(e))
+        commit(p)
+        return project_json(p) | {"new_id": seg.id}
 
     @app.post("/api/projects/{name}/segments/group")
     def group_segments(name: str, body: dict):
@@ -1072,7 +1209,16 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.post("/api/projects/{name}/split")
     def split_api(name: str, body: dict):
+        """Split at timeline time `time`: the clip there, or with `all: true` everything the time is inside
+        on every track (clip, narration, unlinked sound, videos over the video)."""
         p = load(name)
+        if body.get("all"):
+            did = edits.split_all(p, float(body["time"]))
+            n = (1 if did["clip"] else 0) + len(did["sounds"]) + len(did["videos"])
+            if not n:
+                raise HTTPException(400, "nothing to split here")
+            commit(p)
+            return project_json(p) | {"split": did, "pieces": n}
         layout = render.compute_layout(p)
         pl, off = render.locate(layout, float(body["time"]))
         if pl is None or pl.seg.kind != "clip" or off < 0.25 or pl.duration - off < 0.25:
@@ -1085,10 +1231,11 @@ def create_app(cfg: Config) -> FastAPI:
     def cut_api(name: str, body: dict):
         """Remove output-timeline [start, end) and close the gap (ripple delete)."""
         p = load(name)
-        removed = edits.cut_range(p, float(body["start"]), float(body["end"]))
+        linked = bool(body.get("linked"))
+        removed = edits.cut_range(p, float(body["start"]), float(body["end"]), linked=linked)
         if removed <= 0:
             raise HTTPException(400, "nothing to cut there")
-        commit(p)
+        commit(p, follow=not linked)
         return project_json(p) | {"removed": removed}
 
     @app.post("/api/projects/{name}/keep")
@@ -2001,7 +2148,7 @@ def create_app(cfg: Config) -> FastAPI:
         the timeline. Sorted by when it was shot."""
         used = chrono.used_index(root, exclude=p.name)
         srcs = chrono.read_sources(p.folder)
-        on_tl = {s.src for s in p.timeline if s.kind == "clip"}
+        on_tl = {s.src for s in p.timeline if s.kind == "clip"} | {b.file for b in p.videos}     # (a clip over the video counts)
         pip_only = {s.pip.src for s in p.timeline if s.kind == "clip" and s.pip} - on_tl
         by_immich = {v.get("immich"): rel for rel, v in srcs.items() if v.get("immich")}
         zone = chrono.tz(cfg)
@@ -2137,10 +2284,11 @@ def create_app(cfg: Config) -> FastAPI:
             fetch_picked(p, picked, job)
             job.message = "putting them in order"
             pp = load(name)
-            on_tl = {s.src for s in pp.timeline if s.kind == "clip"}
+            on_tl = {s.src for s in pp.timeline if s.kind == "clip"} | {b.file for b in pp.videos}
             gone = {it["rel"] for it in unpicked if it["rel"] in on_tl} if remove else set()
             if gone:
                 pp.timeline = [s for s in pp.timeline if not (s.kind == "clip" and s.src in gone)]
+                pp.videos = [b for b in pp.videos if b.file not in gone]
             srcs = chrono.read_sources(pp.folder)
             new_ids: list[str] = []
             for it in sorted(picked, key=lambda x: x.get("shot") or ""):

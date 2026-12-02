@@ -8,7 +8,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 from . import render
-from .project import Pip, Project, Segment, Sting, Voiceover
+from .project import Pip, Project, Segment, Sting, VideoLayer, Voiceover
 
 MIN_PIECE = 0.1     # leftovers shorter than this (seconds) are dropped instead of kept as slivers
 MIN_TITLE = 0.3     # a title card shortened below this is removed
@@ -77,18 +77,10 @@ def _remap_voiceovers(p: Project, spans: list[tuple[float, float]]) -> None:
         v.at = round(max(0.0, v.at - shift), 3)
 
 
-def follow_content(before: Project, p: Project) -> None:
-    """After any edit to the clips (trim, delete, move, split, insert, speed), move the items placed
-    in timeline time (pictures over the video, voiceovers) so they stay on the frames they were
-    over. Items whose own time the edit changed are left alone."""
-    if not (p.images or p.voiceovers) or not before.timeline:
-        return
-    try:
-        old, new = render.compute_layout(before), render.compute_layout(p)
-    except Exception:
-        return
-    if not old.placed:
-        return
+def time_map(old: "render.Layout", new: "render.Layout"):
+    """A function taking a time on the `old` timeline to where the same frame is on the `new` one (the same
+    piece of the same clip, or a piece split off it; a moment that was trimmed away lands on the nearest edge
+    of what is left, one whose segment is gone where whatever followed it now starts)."""
     old_ids = {pl.seg.id for pl in old.placed}
     new_by_id = {pl.seg.id: pl for pl in new.placed}
 
@@ -112,9 +104,25 @@ def follow_content(before: Project, p: Project) -> None:
             if q is not None:
                 return q.start
         return new.total
+    return where
 
-    before_at = {("i", m.id): m.at for m in before.images} | {("v", v.id): v.at for v in before.voiceovers}
-    for kind, items in (("i", p.images), ("v", p.voiceovers)):
+
+def follow_content(before: Project, p: Project) -> None:
+    """After any edit to the clips (trim, delete, move, split, insert, speed), move the items placed
+    in timeline time (pictures and videos over the video, voiceovers) so they stay on the frames they were
+    over. Items whose own time the edit changed are left alone."""
+    if not (p.images or p.voiceovers or p.videos) or not before.timeline:
+        return
+    try:
+        old, new = render.compute_layout(before), render.compute_layout(p)
+    except Exception:
+        return
+    if not old.placed:
+        return
+    where = time_map(old, new)
+    before_at = ({("i", m.id): m.at for m in before.images} | {("v", v.id): v.at for v in before.voiceovers}
+                 | {("b", b.id): b.at for b in before.videos})
+    for kind, items in (("i", p.images), ("v", p.voiceovers), ("b", p.videos)):
         for m in items:
             t0 = before_at.get((kind, m.id))
             if t0 is not None and abs(t0 - m.at) < 1e-6:
@@ -411,10 +419,12 @@ def title_at(p: Project, t: float, text: str, subtitle: str = "", duration: floa
     return p.add_title(text, subtitle, duration, at=insert_index_at(p, t))
 
 
-def cut_range(p: Project, a: float, b: float) -> float:
+def cut_range(p: Project, a: float, b: float, linked: bool = False) -> float:
     """Ripple delete: remove output-timeline [a, b) and close the gap. Clips are trimmed (or split
     when the range is inside one), title cards shortened or removed, narration after the cut moves
-    up with its pictures. Returns the seconds removed (0 when there was nothing to remove)."""
+    up with its pictures. `linked`: the same stretch is cut out of every other track too (narration,
+    unlinked sound, videos and pictures over the video: ripple_layers), as a razor through all tracks
+    would. Returns the seconds removed (0 when there was nothing to remove)."""
     a, b = sorted((max(0.0, float(a)), max(0.0, float(b))))
     layout = render.compute_layout(p)
     if b - a < 0.02 or not layout.placed or a >= layout.total:
@@ -460,7 +470,11 @@ def cut_range(p: Project, a: float, b: float) -> float:
     p.timeline = new
     _fresh_ids(p)
     removed = max(0.0, layout.total - render.compute_layout(p).total)
-    _remap_voiceovers(p, [(a, a + removed)] if abs(removed - (b - a)) > 0.01 else [(a, b)])
+    span = (a, a + removed) if abs(removed - (b - a)) > 0.01 else (a, b)
+    if linked:
+        ripple_layers(p, *span)
+    else:
+        _remap_voiceovers(p, [span])
     return removed
 
 
@@ -583,13 +597,227 @@ def relink_audio(p: Project, vid: str) -> Segment | None:
     return s
 
 
-def remove_many(p: Project, ids: list[str]) -> int:
-    """Delete segments (sN) and audio layers (vN) in one go. Returns how many went."""
+def remove_many(p: Project, ids: list[str], linked: bool = False) -> int:
+    """Delete segments (sN), audio layers (vN) and videos over the video (bN) in one go. `linked`: what lies
+    over a deleted segment on the other tracks goes with it (its stretch is cut out of every track:
+    ripple_layers), so everything after stays in step. Returns how many went."""
     want = set(ids)
-    n0 = len(p.timeline) + len(p.voiceovers)
-    p.timeline = [s for s in p.timeline if s.id not in want]
+    n0 = len(p.timeline) + len(p.voiceovers) + len(p.videos)
     p.voiceovers = [v for v in p.voiceovers if v.id not in want]
-    return n0 - len(p.timeline) - len(p.voiceovers)
+    p.videos = [b for b in p.videos if b.id not in want]
+    gone = [s.id for s in p.timeline if s.id in want]
+    n = n0 - len(p.timeline) - len(p.voiceovers) - len(p.videos) + len(gone)
+    if not gone:
+        return n
+    if not linked:
+        p.timeline = [s for s in p.timeline if s.id not in want]
+        return n
+    order = [s.id for s in p.timeline]
+    for sid in reversed(gone):                  # last first: the earlier spans stay where they are
+        layout = render.compute_layout(p)
+        pl = next(q for q in layout.placed if q.seg.id == sid)
+        p.timeline = [s for s in p.timeline if s.id != sid]
+        removed = layout.total - (render.compute_layout(p).total if p.timeline else 0.0)
+        if removed > 1e-3:
+            ripple_layers(p, max(0.0, pl.start), max(0.0, pl.start) + removed)
+    _reanchor_music(p, order)
+    return n
+
+
+def _reanchor_music(p: Project, order: list[str]) -> None:
+    """Segments left the main track (`order` = the ids as they were): a music cue that started or ended on
+    one of them now starts on the next one that is still there / ends on the one before; a cue with nothing
+    left under it goes."""
+    here = {s.id for s in p.timeline}
+    pos = {sid: i for i, sid in enumerate(order)}
+    keep = []
+    for m in p.stings:
+        a, b = pos.get(m.from_id), pos.get(m.to_id or m.from_id)
+        if a is None or b is None:
+            keep.append(m)
+            continue
+        while a <= b and order[a] not in here:
+            a += 1
+        while b >= a and order[b] not in here:
+            b -= 1
+        if a > b:
+            continue
+        m.from_id, m.to_id = order[a], order[b]
+        keep.append(m)
+    p.stings = keep
+
+
+# ------------------------------------------------------------------ the track above (V2) and edits through every track
+def _file_len(p: Project, rel: str) -> float | None:
+    try:
+        from .probe import probe
+        return probe(p.resolve(rel), p.cache_dir).duration or None
+    except Exception:
+        return None
+
+
+def video_span(p: Project, b: VideoLayer) -> tuple[float, float] | None:
+    """Where a video over the video plays on the timeline: (start, end); None when its file cannot be read."""
+    end = b.src_out if b.src_out is not None else _file_len(p, b.file)
+    if end is None:
+        return None
+    return b.at, b.at + max(0.0, end - b.src_in) / (b.speed or 1.0)
+
+
+def split_video(p: Project, b: VideoLayer, t: float) -> VideoLayer:
+    """Split a video over the video at output time `t` into two that play on seamlessly. Returns the second."""
+    span = video_span(p, b)
+    if span is None:
+        raise ValueError(f"cannot read {b.file}")
+    if not (span[0] + MIN_PIECE < t < span[1] - MIN_PIECE):
+        raise ValueError("the playhead is not inside that video")
+    cut = round(b.src_in + (t - b.at) * b.speed, 3)
+    b2 = deepcopy(b)
+    b2.id = Project._free_id("b", {x.id for x in p.videos})
+    b2.at, b2.src_in = round(t, 3), cut
+    b2.src_out = b.src_out if b.src_out is not None else round(b.src_in + (span[1] - b.at) * b.speed, 3)
+    b.src_out = cut
+    p.videos.append(b2)
+    p.videos.sort(key=lambda x: x.at)
+    return b2
+
+
+def split_all(p: Project, t: float) -> dict:
+    """The razor through every track at output time `t`: the clip on the main track, every sound (narration,
+    unlinked clip sound) and every video over the video that the time is inside are each split in two there, so
+    the pieces on either side can be moved or deleted together. Returns {clip: new id | None, sounds: [new
+    ids], videos: [new ids]}."""
+    out: dict = {"clip": None, "sounds": [], "videos": []}
+    layout = render.compute_layout(p)
+    pl, off = render.locate(layout, t)
+    if pl is not None and pl.seg.kind == "clip" and off >= MIN_PIECE and pl.duration - off >= MIN_PIECE:
+        out["clip"] = split_segment(p, pl, off).id
+    for v in list(p.voiceovers):
+        fd = _file_len(p, v.file)
+        span = layer_span(v, fd)
+        if span and span[0] + MIN_PIECE < t < span[1] - MIN_PIECE:
+            out["sounds"].append(split_voiceover(p, v, t, fd).id)
+    for b in list(p.videos):
+        span = video_span(p, b)
+        if span and span[0] + MIN_PIECE < t < span[1] - MIN_PIECE:
+            out["videos"].append(split_video(p, b, t).id)
+    return out
+
+
+def ripple_layers(p: Project, a: float, b: float) -> dict:
+    """Output time [a, b) was removed from the main track: take the same stretch out of every other track.
+    A sound or a video over the video that plays through it loses that part (trimmed at either end, split in
+    two around it, or removed when nothing but a sliver is left), a picture is shortened, and everything
+    after moves up by the length removed, so all tracks stay in step. Returns {removed: [ids], trimmed:
+    [ids], split: [[id, new id]]}."""
+    out: dict = {"removed": [], "trimmed": [], "split": []}
+    gap = b - a
+    if gap <= 1e-3:
+        return out
+
+    def cut(items: list, span_of, split) -> list:
+        keep = []
+        for x in list(items):
+            span = span_of(x)
+            if span is None:                               # unreadable file: just keep it in step
+                if x.at >= b:
+                    x.at = round(x.at - gap, 3)
+                elif x.at > a:
+                    x.at = round(a, 3)
+                keep.append(x)
+                continue
+            s0, s1 = span
+            spd = x.speed or 1.0
+            if s1 <= a + 1e-3:
+                keep.append(x)
+            elif s0 >= b - 1e-3:
+                x.at = round(x.at - gap, 3)
+                keep.append(x)
+            else:
+                left, right = a - s0, s1 - b
+                if left <= MIN_PIECE and right <= MIN_PIECE:
+                    out["removed"].append(x.id)
+                elif left > MIN_PIECE and right > MIN_PIECE:
+                    x2 = split(x, b)                       # (appended to the list by the split)
+                    x.src_out = round(x.src_in + left * spd, 3)
+                    x2.at = round(a, 3)
+                    keep += [x, x2]
+                    out["split"].append([x.id, x2.id])
+                elif left > MIN_PIECE:
+                    x.src_out = round(x.src_in + left * spd, 3)
+                    keep.append(x)
+                    out["trimmed"].append(x.id)
+                else:
+                    x.src_in = round(x.src_in + (b - s0) * spd, 3)
+                    x.at = round(a, 3)
+                    keep.append(x)
+                    out["trimmed"].append(x.id)
+        keep.sort(key=lambda x: x.at)
+        return keep
+
+    p.voiceovers = cut(p.voiceovers, lambda v: layer_span(v, _file_len(p, v.file)),
+                       lambda v, t: split_voiceover(p, v, t, _file_len(p, v.file)))
+    p.videos = cut(p.videos, lambda v: video_span(p, v), lambda v, t: split_video(p, v, t))
+    imgs = []
+    for m in p.images:
+        s0, s1 = m.at, m.at + m.duration
+        if s1 <= a:
+            imgs.append(m)
+        elif s0 >= b:
+            m.at = round(m.at - gap, 3)
+            imgs.append(m)
+        else:
+            left = max(0.0, a - s0) + max(0.0, s1 - b)
+            if left < 0.2:
+                out["removed"].append(m.id)
+                continue
+            m.at, m.duration = round(min(s0, a), 3), round(left, 3)
+            imgs.append(m)
+            out["trimmed"].append(m.id)
+    p.images = imgs
+    return out
+
+
+def lift_segments(p: Project, ids: list[str], at: float) -> list[VideoLayer]:
+    """Move clips from the main track to the track above: they leave the main track (which closes up) and
+    play over the video one after another from output time `at` (a time on the timeline as it was before
+    they left; it follows its frame). Their own sound is off there — the main track's carries on — until
+    the layer's volume is raised. Returns the new layers."""
+    layout = render.compute_layout(p)
+    moving = [pl for pl in layout.placed if pl.seg.id in set(ids) and pl.seg.kind == "clip"]
+    if not moving:
+        raise ValueError("select one or more clips to put over the video")
+    if any(pl.seg.pip is not None for pl in moving):
+        raise ValueError("a clip that has a frame over it cannot go over the video itself; take its frame off first")
+    gone = {pl.seg.id for pl in moving}
+    if all(s.id in gone for s in p.timeline):
+        raise ValueError("something has to stay on the main track for these to play over")
+    order = [s.id for s in p.timeline]
+    p.timeline = [s for s in p.timeline if s.id not in gone]
+    new = render.compute_layout(p)
+    inside = next((pl for pl in moving if pl.start - 1e-6 <= at < pl.end), None)
+    t = max(0.0, time_map(layout, new)(inside.start if inside else float(at)))
+    t = round(min(t, max(0.0, new.total - 0.1)), 3)
+    made = []
+    for pl in moving:
+        s = pl.seg
+        b = p.add_video(s.src, t, src_in=round(pl.src_in, 3), src_out=round(pl.src_out, 3), speed=s.speed, fit=s.fit,
+                        channel=s.channel, polish=s.polish, mic=s.mic, cam=s.cam, lens=s.lens, note=s.note)
+        made.append(b)
+        t = round(t + pl.duration, 3)
+    _reanchor_music(p, order)
+    return made
+
+
+def drop_video(p: Project, bid: str) -> Segment:
+    """Put a video that plays over the video into the main track instead, at the time it starts (the clip
+    under it is split there and what follows moves later): a cutaway with its own sound. Returns the clip."""
+    b = p.video(bid)
+    idx = insert_index_at(p, b.at)
+    seg = p.add_clip(b.file, at=idx, in_=b.src_in, out=b.src_out, speed=b.speed, fit=b.fit, volume=b.volume or 1.0,
+                     channel=b.channel, polish=b.polish, mic=b.mic, cam=b.cam, lens=b.lens, note=b.note)
+    p.videos = [x for x in p.videos if x.id != bid]
+    return seg
 
 
 # ------------------------------------------------------------------ narration punch-in (narration mode)

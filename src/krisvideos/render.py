@@ -20,7 +20,7 @@ from . import hw
 from . import media, titles
 from .config import Config, lens_for
 from .probe import MediaInfo, probe
-from .project import Overlay, Pip, Project, Segment
+from .project import Overlay, Pip, Project, Segment, Voiceover
 
 AUDIO_FMT = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
 MASTER_LUFS = -16.0      # loudness of the final mix (clips are matched to audio.target_lufs, then gained to this)
@@ -366,6 +366,7 @@ def voice_jobs(p: Project, infos=None) -> list[tuple[Path, Path, str, float]]:
     items = [(s.src, s.channel, s.polish, s.mic) for s in p.timeline
              if s.kind == "clip" and not s.mute and s.volume > 0 and s.speed <= MUTE_ABOVE]
     items += [(v.file, v.channel, v.polish, v.mic) for v in p.voiceovers if v.volume > 0]
+    items += [(b.file, b.channel, b.polish, b.mic) for b in p.videos if b.volume > 0 and b.speed <= MUTE_ABOVE]
     for rel, channel, setting, mic in items:
         if not polish_on(p, setting, mic):
             continue
@@ -798,6 +799,89 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = hw.DEFAULT_HDR_M
         filters.append(f"[{V}][{tag}{n}]overlay=0:0:eof_action=pass:enable='between(t,{a:.3f},{b:.3f})'[V{tag}{n}]")
         V = f"V{tag}{n}"
 
+    # videos over the video (the track above the main one, project.videos): each covers the picture for its
+    # stretch of the timeline while the main track's sound carries on. A layer in this window yields exactly the
+    # frames fa..fb-1 of the window's grid (so a shard's part and the whole agree frame for frame), stamped 0.4
+    # of a frame early: the overlay then pairs output frame n with layer frame n whatever microsecond rounding
+    # the joined picture's stamps picked up, and `enable` switches it on for exactly those frames.
+    for n, b in enumerate(p.videos if want_v else []):
+        bpath = p.resolve(b.file)
+        if not bpath.exists():
+            warnings.append(f"video over the video not found: {b.file}")
+            continue
+        try:
+            binfo = probe(bpath, p.cache_dir)
+        except Exception:
+            warnings.append(f"video over the video {b.id}: cannot read {b.file}")
+            continue
+        if not binfo.has_video:
+            continue
+        spd = b.speed or 1.0
+        b_in = max(0.0, min(b.src_in, binfo.duration))
+        b_out = binfo.duration if b.src_out is None else max(b_in, min(b.src_out, binfo.duration))
+        end_abs = min(full.total, b.at + (b_out - b_in) / spd)
+        # on the output's frame grid, in whole frames from the start of the vlog: the layer is frames F0..F1-1,
+        # this window shows Fa..Fe-1 of them, and frame Fa plays the file from (Fa - F0) frames in — the same in a
+        # shard as in a single pass, wherever the window starts
+        F0, F1 = int(round(b.at * FPS)), int(round(end_abs * FPS))
+        w0 = int(round(t0 * FPS))
+        Fa, Fe = max(F0, w0), min(F1, int(round(t1 * FPS)))
+        fa, fb = Fa - w0, Fe - w0
+        nf = fb - fa
+        if nf < 1:
+            continue
+        ldur = nf / FPS
+        src_a = b_in + (Fa - F0) / FPS * spd
+        seek_at, back = _lead_in(src_a, binfo, FPS / spd)
+        dec = _hwdec(binfo, hdr_mode, True, spd, bpath, FPS)
+        if "nokey" in dec and seek_at > 0:
+            seek_at = _on_keyframes(bpath, seek_at, spd / FPS)
+        src_len = ldur * spd + 0.25 * spd
+        kb = add_input(["-an"] + dec + (["-ss", f"{seek_at:.3f}"] if seek_at > 0 else []) + ["-t", f"{src_len + back:.3f}", "-i", str(bpath)])
+        chain = _grid_chain(FPS, spd, back, src_len)
+        if spd != 1.0:
+            chain += [f"setpts=PTS/{spd:.6g}", f"fps={FPS}"]
+        blens = lens_filter(lens_params(b.lens, b.cam, lenses))
+        hdr = binfo.hdr and hdr_mode != "none"
+        fw, fh = _fit(binfo.width, binfo.height, W, H)
+        if blens and not hdr:
+            chain.append(blens)
+        if hdr:
+            any_hdr = True
+            chain.append(_hdr_chain(hdr_mode, fw, fh).rstrip(","))
+            if blens:
+                chain.append(blens)
+        if b.fit == "cover":
+            chain.append(f"scale={W}:{H}:force_original_aspect_ratio=increase:flags=bicubic,crop={W}:{H}")
+        else:
+            chain.append(f"scale={fw}:{fh}:flags=bicubic")
+            if (fw, fh) != (W, H):
+                ox, oy = (W - fw) // 2, (H - fh) // 2
+                if p.style.backdrop == "blur" and (fw < W * 0.92 or fh < H * 0.92):
+                    sw, sh = max(2, W // 8 // 2 * 2), max(2, H // 8 // 2 * 2)
+                    chain.append(f"split=2[bfg{n}][bbk{n}];[bbk{n}]scale={sw}:{sh}:force_original_aspect_ratio=increase,"
+                                 f"crop={sw}:{sh},boxblur=6:2,eq=brightness=-0.10:saturation=0.85,"
+                                 f"scale={W}:{H}:flags=bilinear,setsar=1[bbb{n}];[bbb{n}][bfg{n}]overlay={ox}:{oy}")
+                else:
+                    chain.append(f"pad={W}:{H}:{ox}:{oy}:color=black")
+        chain.append(f"setsar=1,format=yuv420p,trim=duration={ldur + 0.25:.3f},setpts=PTS-STARTPTS,"
+                     f"fps={FPS},tpad=stop={nf}:stop_mode=clone,trim=end_frame={nf},fps={FPS}")
+        fd = min(b.fade, (end_abs - b.at) / 3)
+        if fd > 0.02:              # a dissolve in / out, only at the layer's own ends (not where a window cuts it)
+            fades = []
+            if b.at >= t0 - 1e-3:
+                fades.append(f"fade=t=in:st=0:d={fd:.3f}:alpha=1")
+            if end_abs <= t1 + 1e-3:
+                fades.append(f"fade=t=out:st={max(0.0, ldur - fd):.3f}:d={fd:.3f}:alpha=1")
+            if fades:
+                chain.append("format=yuva420p," + ",".join(fades))
+        chain.append(f"settb=AVTB,setpts=PTS+{(fa - 0.4) / FPS:.6f}/TB")
+        filters.append(f"[{kb}:v]{','.join(chain)}[bl{n}]")
+        # (eof_action=repeat: at the layer's end ffmpeg's framesync drops a `pass` input one tick after its last
+        # stamp, i.e. before the output frame that belongs to it; `enable` is what ends the layer)
+        filters.append(f"[{V}][bl{n}]overlay=0:0:eof_action=repeat:enable='between(t,{(fa - 0.5) / FPS:.5f},{(fb - 0.5) / FPS:.5f})'[Vbl{n}]")
+        V = f"Vbl{n}"
+
     # pictures over the video (the images track), stacked in list order, each fading in and out
     for n, im in enumerate(p.images):
         src = p.resolve(im.file)
@@ -829,6 +913,10 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = hw.DEFAULT_HDR_M
     if want_a:
         # voiceovers (narration layers), mixed over the segment audio with optional ducking
         vos = [v for v in p.voiceovers if p.resolve(v.file).exists() and v.at < total]
+        # a video over the video with its own sound turned up plays it like an unlinked clip's sound
+        vos += [Voiceover(file=b.file, at=b.at, volume=b.volume, duck_clips=False, polish=b.polish, kind="clip",
+                          src_in=b.src_in, src_out=b.src_out, speed=b.speed, channel=b.channel, mic=b.mic, id=b.id)
+                for b in p.videos if b.volume > 0 and p.resolve(b.file).exists() and b.at < total]
         for v in p.voiceovers:
             if not p.resolve(v.file).exists():
                 warnings.append(f"voiceover file not found: {v.file}")
@@ -1111,6 +1199,14 @@ def no_split_zones(p: Project, layout: Layout) -> list[tuple[float, float]]:
     for im in p.images:
         a, b = im.at, im.at + im.duration
         zones += [(a - g, a + im.fade + g), (b - im.fade - g, b + g)]
+    for bl in p.videos:                 # a video over the video that dissolves in / out
+        if bl.fade > 0.02:
+            try:
+                bdur = probe(p.resolve(bl.file), p.cache_dir).duration
+            except Exception:
+                continue
+            e = bl.at + (min(bl.src_out, bdur) if bl.src_out is not None else bdur) / (bl.speed or 1.0) - bl.src_in / (bl.speed or 1.0)
+            zones += [(bl.at - g, bl.at + bl.fade + g), (e - bl.fade - g, e + g)]
     for _, at, hold, _ in credit_spans(p, layout):
         zones += [(at - g, at + 0.4 + g), (at + hold - 0.4 - g, at + hold + g)]
     zones.sort()

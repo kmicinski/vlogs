@@ -70,7 +70,7 @@ def _seg(p: Project, ref: str):
     """A segment by index or id — or an audio layer (v2) for `vlog set`, which shares the fields that make sense."""
     if ref.isdigit():
         return p.timeline[int(ref)]
-    for v in p.voiceovers:
+    for v in [*p.voiceovers, *p.videos]:        # (bN: a video over the video)
         if v.id == ref:
             return v
     return p.timeline[p.index_of(ref)]
@@ -282,12 +282,50 @@ def cmd_title_at(cfg, a):
 
 def cmd_cut(cfg, a):
     p = _project(cfg, a.project)
-    removed = edits.cut_range(p, parse_time(a.start), parse_time(a.end))
+    removed = edits.cut_range(p, parse_time(a.start), parse_time(a.end), linked=not a.one_track)
     if removed <= 0:
         sys.exit("nothing to cut there")
     p.save()
-    print(f"cut out {fmt_time(removed)}")
+    print(f"cut out {fmt_time(removed)}" + ("" if a.one_track else " of every track"))
     cmd_show(cfg, a)
+
+
+def cmd_over(cfg, a):
+    """Clips over the video (track V2): timeline clips are lifted off the main track, a file is added there;
+    --down puts a V2 video into the main track."""
+    p = _project(cfg, a.project)
+    before = _snapshot(p)
+    try:
+        if a.down:
+            for bid in a.what:
+                seg = edits.drop_video(p, bid)
+                print(f"{bid} -> {seg.id} in the main track")
+        elif all(any(s.id == w for s in p.timeline) for w in a.what):
+            made = edits.lift_segments(p, a.what, parse_time(a.at or 0))
+            print("over the video: " + ", ".join(f"{b.id} at {fmt_time(b.at)}" for b in made))
+        else:
+            t = parse_time(a.at or 0)
+            for w in a.what:
+                src = _import(p, Path(w))
+                b = p.add_video(src, t, src_in=parse_time(a.in_ or 0), src_out=parse_time(a.out) if a.out else None,
+                                speed=a.speed or 1.0, volume=max(0.0, a.sound or 0.0))
+                span = edits.video_span(p, b)
+                print(f"{b.id}: {src} over the video from {fmt_time(b.at)}" + (f" to {fmt_time(span[1])}" if span else ""))
+                t = span[1] if span else t
+    except (ValueError, KeyError) as e:
+        sys.exit(str(e))
+    edits.follow_content(before, p)         # what is over the main track stays on its frames
+    p.save()
+
+
+def cmd_split(cfg, a):
+    p = _project(cfg, a.project)
+    did = edits.split_all(p, parse_time(a.time))
+    n = (1 if did["clip"] else 0) + len(did["sounds"]) + len(did["videos"])
+    if not n:
+        sys.exit("nothing to split there")
+    p.save()
+    print(f"split {n} track{'s' if n != 1 else ''} at {a.time}: " + ", ".join(x for x in [did['clip'], *did['sounds'], *did['videos']] if x))
 
 
 def cmd_keep(cfg, a):
@@ -603,6 +641,12 @@ def cmd_frame(cfg, a):
         aspect = pi.height / pi.width if pi.width and pi.height else 9 / 16
     except Exception:
         aspect = 9 / 16
+    if (a.layout or "corner") == "full":       # B-roll over the whole picture is a video on the track above (V2)
+        b = p.add_video(src, parse_time(a.at or 0), src_in=parse_time(a.in_ or 0), src_out=parse_time(a.out) if a.out else None,
+                        speed=a.speed or 1.0, volume=max(0.0, float(a.sound or 0.0)))
+        p.save()
+        print(f"{b.id}: {src} over the video from {fmt_time(b.at)}" + (f" at x{a.speed:g}" if a.speed and a.speed != 1 else ""))
+        return
     try:
         seg = edits.insert_pip(p, parse_time(a.at or 0), src, parse_time(a.in_ or 0), parse_time(a.out) if a.out else None,
                                a.speed or 1.0, a.layout or "corner", a.pos, aspect)
@@ -801,6 +845,10 @@ def cmd_show(cfg, a):
         ch = media.effective_channel(p.resolve(v.file), p.cache_dir, v.channel, compute=False) if p.resolve(v.file).exists() else "stereo"
         aud = f"  audio={v.channel}" + (f"→{ch} to both ears" if ch in ("left", "right") else "→mono" if ch == "mix" else "") if v.channel != "auto" or ch != "stereo" else ""
         print(f"  {v.id:>4}  {fmt_time(v.at):>7}          VOICE  {v.file}{part} vol={v.volume}{'' if v.duck_clips else ' no-duck'}{'' if v.polish == 'auto' else '  voice=' + ('polished' if v.polish == 'on' else 'as recorded')}{aud}")
+    for b in p.videos:
+        span = edits.video_span(p, b)
+        spd = f" x{b.speed:g}" if b.speed != 1 else ""
+        print(f"  {b.id:>4}  {fmt_time(b.at):>7} - {fmt_time(span[1]) if span else '?':<7} OVER   {b.file} [{fmt_time(b.src_in)} - {fmt_time(b.src_out) if b.src_out is not None else 'end'}]{spd}" + (f" sound={b.volume:g}" if b.volume else "") + (f" dissolve={b.fade:g}" if b.fade else ""))
     for m in p.images:
         where = "full screen" if not m.box else f"box x={m.box[0]:.2f} y={m.box[1]:.2f} w={m.box[2]:.2f}"
         print(f"  {m.id:>4}  {fmt_time(m.at):>7} - {fmt_time(m.at + m.duration):<7} IMAGE  {m.file}  {where}")
@@ -909,7 +957,9 @@ def main(argv=None):
     s = sub.add_parser("title"); s.add_argument("project"); s.add_argument("text"); s.add_argument("--sub"); s.add_argument("--kicker"); s.add_argument("--image"); s.add_argument("--dur", type=float, default=3.0); s.add_argument("--at", type=int); s.set_defaults(fn=cmd_title)
     s = sub.add_parser("masthead"); s.add_argument("project"); s.add_argument("--dur", type=float, default=3.0); s.add_argument("--at", type=int); s.set_defaults(fn=cmd_masthead)
     s = sub.add_parser("title-at"); s.add_argument("project"); s.add_argument("time"); s.add_argument("text"); s.add_argument("--sub"); s.add_argument("--dur", type=float, default=3.0); s.set_defaults(fn=cmd_title_at)
-    s = sub.add_parser("cut", help="remove a stretch of the output timeline and close the gap"); s.add_argument("project"); s.add_argument("start"); s.add_argument("end"); s.set_defaults(fn=cmd_cut)
+    s = sub.add_parser("cut", help="remove a stretch of the output timeline and close the gap"); s.add_argument("project"); s.add_argument("start"); s.add_argument("end"); s.add_argument("--one-track", action="store_true", help="only the clips: narration and videos over them keep their length (the default cuts the stretch out of every track)"); s.set_defaults(fn=cmd_cut)
+    s = sub.add_parser("over", help="put clips over the video (track V2): the main track's sound carries on"); s.add_argument("project"); s.add_argument("what", nargs="+", help="clips on the timeline (s4 s5: they leave the main track), a video file (added over the video), or with --down a V2 video (b2: into the main track)"); s.add_argument("--at", help="timeline time they start at (default 0:00)"); s.add_argument("--in", dest="in_", help="file: start in the video"); s.add_argument("--out", help="file: end in the video"); s.add_argument("--speed", type=float); s.add_argument("--sound", type=float, help="its own sound, 0 (off, default) to 1"); s.add_argument("--down", action="store_true", help="put the V2 video(s) into the main track instead"); s.set_defaults(fn=cmd_over)
+    s = sub.add_parser("split", help="split every track at a timeline time (the clip, narration, sounds, videos over the video)"); s.add_argument("project"); s.add_argument("time"); s.set_defaults(fn=cmd_split)
     s = sub.add_parser("keep", help="trim the clip(s) there to just that stretch"); s.add_argument("project"); s.add_argument("start"); s.add_argument("end"); s.set_defaults(fn=cmd_keep)
     s = sub.add_parser("caption"); s.add_argument("project"); s.add_argument("seg"); s.add_argument("text"); s.add_argument("--at"); s.add_argument("--dur", type=float); s.add_argument("--position", default="bottom"); s.set_defaults(fn=cmd_caption)
     s = sub.add_parser("trim"); s.add_argument("project"); s.add_argument("seg"); s.add_argument("--in", dest="in_"); s.add_argument("--out"); s.set_defaults(fn=cmd_trim)

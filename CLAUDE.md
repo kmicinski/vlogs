@@ -19,7 +19,8 @@ GUI reloads it within ~3s) or with the CLI, then run a preview:
 ```sh
 vlog show 2026-10-22                      # see ids, timeline times, source in/out
 vlog title-at 2026-10-22 0:32 "Lunch"     # timeline-time → splits the clip there
-vlog cut 2026-10-22 0:12 0:15             # "cut out 12 to 15 s": ripple delete in timeline time
+vlog cut 2026-10-22 0:12 0:15             # "cut out 12 to 15 s": ripple delete in timeline time, through every track
+vlog over 2026-10-22 s5 s6 --at 0:40      # "put those clips over me talking from 0:40" (track V2, see Two video tracks)
 vlog keep 2026-10-22 0:12 0:15            # "keep just 12–15 s of that clip": trim to the range
 vlog image 2026-10-22 ~/Desktop/map.png --at 0:31 --for 4 --size small --pos tr   # picture over the video
 vlog set 2026-10-22 s4 mute=true speed=1.5
@@ -103,6 +104,61 @@ MediaRecorders in one session (`record/start` body `pip: {...}`, chunks with `?t
 `pip_layout: "corner:br"`, `pip_swap`, `pip: null`. CLI: `vlog pip`; `vlog show` prints `pip=…`.
 When Kris says "show the screen big and me small" → `pip_layout corner` (or `--swap` first if the
 camera is the main clip); "put me on top" → `stacked`; "just the screen" → `hidden`.
+
+**Two video tracks, and edits through every track (2026-12-02).** Kris wanted what Premiere gives him: record
+himself on camera with the mic (the main track, "A-roll"), lay the other videos over it wherever he likes while he
+keeps talking ("B-roll"), and have a split or a cut go through everything at once ("when I split, I want everything
+to split"; editing narration and video separately "sucks compared to Premiere").
+- **V2 = `project.videos`** (`VideoLayer`: `clip`, `at` timeline seconds, `in`/`out`, `speed`, `volume` 0 = silent
+  (default: the main track's sound carries on), `fit` contain|cover, `fade` = dissolve seconds (0 = cut), `channel`
+  /`polish`/`mic`/`cam`/`lens` like a clip, ids `bN`). It lives in timeline time like narration and pictures: it can
+  sit anywhere, run across cuts and title cards, overlap another (the later one is on top). Pictures (`images`) are
+  **V3** now (the lane label changed), V1 is the timeline. The old per-clip `pip` with layout `full` still renders
+  for old vlogs, but "over the video" in the trimmer, `vlog frame --layout full` and everything new make a V2 layer.
+- Render: `build_plan` overlays each layer on the *joined* picture, before the pictures. On the output's frame grid
+  a layer is frames `F0..F1-1` of the whole vlog; a window shows `Fa..Fe-1` and frame `Fa` plays the file from
+  `(Fa - F0)` frames in, so shards equal a single pass (test: PSNR ≥ 44 dB incl. iPhone HDR at 28×, which takes the
+  keyframes-only path like a clip). Two traps, both hit: the layer's stamps go 0.4 frame *early* (`settb=AVTB,
+  setpts=PTS+(fa-0.4)/FPS/TB`) because the joined picture's stamps carry microsecond rounding and an exact tie
+  repeats every third frame; and the overlay is `eof_action=repeat` with `enable=between(t, …)` ending it —
+  framesync drops a `pass` input one *tick* after its last stamp, i.e. before the output frame that belongs to it
+  (the last frame of every shard showed the main track). Its sound (volume > 0) is mixed like an unlinked clip's
+  (a synthetic `Voiceover(kind=clip)` in the audio pass). Layers cover the main clips' captions (also the burned
+  narration captions): known, not handled.
+- Edits (`edits.py`): `split_all(p, t)` = the razor through every track (clip, narration + unlinked sound via
+  `split_voiceover`, V2 via `split_video`); `ripple_layers(p, a, b)` takes [a, b) out of every other track (trim /
+  split around / remove, pictures shortened, later ones move up); `cut_range(..., linked=True)` and
+  `remove_many(..., linked=True)` call it (a deleted segment's span, last first; music cues are re-anchored by
+  `_reanchor_music`); `lift_segments(p, ids, at)` moves clips from V1 to V2 from `at` one after another (V1 closes
+  up; refused for clips with an inset, or when nothing would stay on V1); `drop_video(p, bid)` puts a layer into
+  V1 at its start (a cutaway). `follow_content` moves layers with their frames on every other edit (`time_map`).
+- Server: `POST split {time, all: true}` → `pieces`; `POST cut {…, linked}`; `POST segments/remove {ids (sN/vN/bN),
+  linked}` → `removed`, `also`; linked edits `commit(p, follow=False)` (the tracks are already where they belong);
+  `POST segments/lift {ids, at}` → `new_ids`; `POST videos {src|items, at, in, out, speed, volume}` → `new_ids`,
+  `end`; `PATCH|DELETE videos/{bid}`; `POST videos/{bid}/split {at}`, `/drop`. Project JSON `videos[]` (`at`,
+  `end`, `duration`, `in`, `out`, `proxy_url`, `smooth_speed`, …). A layer's file counts as used (picker, other
+  vlogs' "used", `prepare_missing`, the state signature).
+- GUI: lane `#v2Lane` between V3 and V1 (`renderV2Lane`: filmstrip blocks, drag = move, drag an end = trim, both
+  snap to the playhead / cuts / other blocks; a V1 block dragged up onto the lane is lifted there); **B** (`overKey`)
+  lifts the selected clip(s) to V2 starting at the playhead (the playhead must be outside them: click the ruler
+  first) or puts a selected layer back into V1; inspector `renderVideoInspector` (start, in/out, speed, its own
+  sound, fit, cut / dissolve, split, into the main track, delete); the live player shows the top layer in `#vL0/
+  #vL1` (`VP.syncLayers`, the second element preloads the next). **⛓ All tracks** (toolbar, `LINKED()`,
+  localStorage `kv.linked`, on by default): S / ✂ splits everything under the playhead, ⌫ on a marked part or on
+  selected clips removes that stretch from every track (the toast says what else went); off = the old
+  one-track behaviour (S splits the clip, or the selected sound / layer).
+- CLI: `vlog over PROJ s4 s5 --at 0:32` (lift), `vlog over PROJ file.mov --at 0:32 [--in --out --speed --sound]`,
+  `vlog over PROJ b2 --down`, `vlog split PROJ 0:45` (every track), `vlog cut PROJ a b` now cuts every track
+  (`--one-track` = the old way), `vlog set PROJ b2 at=|in=|out=|speed=|volume=|fade=`, `vlog show` prints `OVER` rows.
+- When Kris says "put the timelapses over me talking" → record the take (R), then lift the clips (`vlog over PROJ
+  s5 s6 … --at <the take's start>`, or in the GUI select them, click the ruler on the take, B); "show me again
+  here" → trim / split+delete the layer there; "cut this bit out of everything" → mark it, ⌫ (All tracks on).
+- Also fixed on the way: the player could push the timeline off the bottom of the window (inspector closes while
+  the picture is as wide as its box: the box grew with the picture and stayed) — `#app` has a bounded row and
+  `#stage` `min-height: 0` now.
+- Tests (scratchpad `v2/t/`): `render_check.py` (serial = parallel, every layer on exactly its frames, none
+  repeated), `api_check.py` (21: split all, linked delete / cut, undo, lift / drop, layer CRUD), `ui_v2.py` (28,
+  Playwright: lane, B, drag up, drag / trim, player in step, S, ⌫, One track, inspector).
 
 Timeline edits in output time live in `edits.py` (`split_segment`, `insert_index_at`, `title_at`,
 `cut_range`, `keep_range`, `set_in`): they keep overlays on their frames and move voiceovers with

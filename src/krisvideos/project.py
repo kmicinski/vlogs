@@ -259,6 +259,72 @@ def lens_value(v) -> "tuple[float, float] | str | None":
     raise ValueError(f"lens must be off, auto or k1,k2: {v!r}")
 
 
+@dataclass
+class VideoLayer:
+    """A video on the track above the main one (V2): it covers the picture from output time `at` for the
+    part of its file from `in` to `out` at `speed`, while the main track's sound carries on — B-roll over
+    a talking take, as in any editor with two video tracks. `volume` > 0 mixes its own sound in. It lives
+    in timeline time, so it can be dragged anywhere, runs across cuts in the main track, and is split,
+    cut and deleted together with what is under it (edits.split_all / ripple_layers)."""
+    file: str                       # project-relative (clips/...)
+    at: float = 0.0                 # output-timeline seconds
+    src_in: float = 0.0
+    src_out: float | None = None    # None = the end of the file
+    speed: float = 1.0
+    volume: float = 0.0             # its own sound: 0 = silent (the main track's sound carries on)
+    fit: str = "contain"            # contain (the whole picture, bars filled like a clip's) | cover (crop to fill)
+    fade: float = 0.0               # seconds it dissolves in and out (0 = a cut)
+    channel: str = "auto"           # how its sound is heard, like a clip's
+    polish: str = "auto"
+    mic: str = ""
+    cam: str = ""                   # the camera it was recorded with (lens correction), like a clip's
+    lens: tuple | str | None = None
+    id: str = ""
+    note: str = ""
+
+    @classmethod
+    def from_dict(cls, d: dict, idx: int) -> "VideoLayer":
+        ch = str(d.get("channel") or "auto")
+        return cls(file=str(d.get("clip") or d.get("file")), at=max(0.0, parse_time(d.get("at", 0))),
+                   src_in=max(0.0, parse_time(d.get("in", 0))), src_out=parse_time(d["out"]) if d.get("out") is not None else None,
+                   speed=max(0.01, float(d.get("speed", 1.0) or 1.0)), volume=max(0.0, float(d.get("volume", 0.0) or 0.0)),
+                   fit=str(d.get("fit") or "contain"), fade=max(0.0, float(d.get("fade", 0.0) or 0.0)),
+                   channel=ch if ch in CHANNELS else "auto", polish=polish_value(d.get("polish")), mic=str(d.get("mic") or ""),
+                   cam=str(d.get("cam") or ""), lens=lens_value(d.get("lens")),
+                   id=str(d.get("id") or f"b{idx+1}"), note=str(d.get("note") or ""))
+
+    def to_dict(self) -> dict:
+        d: dict[str, Any] = {"clip": self.file, "at": round(self.at, 3)}
+        if self.src_in:
+            d["in"] = round(self.src_in, 3)
+        if self.src_out is not None:
+            d["out"] = round(self.src_out, 3)
+        if self.speed != 1.0:
+            d["speed"] = self.speed
+        if self.volume:
+            d["volume"] = self.volume
+        if self.fit != "contain":
+            d["fit"] = self.fit
+        if self.fade:
+            d["fade"] = self.fade
+        if self.channel != "auto":
+            d["channel"] = self.channel
+        if self.polish != "auto":
+            d["polish"] = self.polish
+        if self.mic:
+            d["mic"] = self.mic
+        if self.cam:
+            d["cam"] = self.cam
+        if self.lens == "off":
+            d["lens"] = "off"
+        elif isinstance(self.lens, tuple):
+            d["lens"] = {"k1": round(self.lens[0], 4), "k2": round(self.lens[1], 4)}
+        if self.note:
+            d["note"] = self.note
+        d["id"] = self.id
+        return d
+
+
 CREDIT_POSITIONS = ("tl", "tr", "bl", "br")
 
 
@@ -536,6 +602,7 @@ class Project:
     voiceovers: list[Voiceover] = field(default_factory=list)
     stings: list[Sting] = field(default_factory=list)
     images: list[ImageLayer] = field(default_factory=list)
+    videos: list[VideoLayer] = field(default_factory=list)     # V2: videos over the main track
     extra: dict = field(default_factory=dict)    # unknown top-level keys, preserved
 
     # ------------------------------------------------------------------ paths
@@ -588,7 +655,7 @@ class Project:
     @classmethod
     def from_dict(cls, data: dict, folder: Path) -> "Project":
         folder = Path(folder)
-        known = {"title", "date", "output", "style", "music", "audio", "timeline", "voiceovers", "stings", "images"}
+        known = {"title", "date", "output", "style", "music", "audio", "timeline", "voiceovers", "stings", "images", "videos"}
         p = cls(name=folder.name, folder=folder)
         p.title = str(data.get("title") or folder.name)
         p.date = str(data.get("date") or "")
@@ -600,6 +667,12 @@ class Project:
         p.voiceovers = [Voiceover.from_dict(v, i) for i, v in enumerate(data.get("voiceovers") or [])]
         p.stings = [Sting.from_dict(v, i) for i, v in enumerate(data.get("stings") or [])]
         p.images = [ImageLayer.from_dict(v, i) for i, v in enumerate(data.get("images") or [])]
+        p.videos = [VideoLayer.from_dict(v, i) for i, v in enumerate(data.get("videos") or []) if isinstance(v, dict) and (v.get("clip") or v.get("file"))]
+        seen_b: set[str] = set()
+        for i, b in enumerate(p.videos):
+            if not b.id or b.id in seen_b:
+                b.id = p._free_id("b", seen_b | {x.id for x in p.videos[i + 1:]})
+            seen_b.add(b.id)
         p.extra = {k: v for k, v in data.items() if k not in known}
         p.renumber_ids()
         return p
@@ -623,6 +696,8 @@ class Project:
             d["stings"] = [m.to_dict() for m in self.stings]
         if self.images:
             d["images"] = [m.to_dict() for m in self.images]
+        if self.videos:
+            d["videos"] = [m.to_dict() for m in self.videos]
         return d
 
     def save(self) -> None:
@@ -672,6 +747,26 @@ class Project:
         m = ImageLayer(file=file, at=max(0.0, at), duration=max(0.2, duration), id=f"i{n}", **kw)
         self.images.append(m)
         return m
+
+    @staticmethod
+    def _free_id(prefix: str, taken) -> str:
+        n = 1
+        while f"{prefix}{n}" in taken:
+            n += 1
+        return f"{prefix}{n}"
+
+    def add_video(self, file: str, at: float, **kw) -> VideoLayer:
+        """A video on the track above the main one, from output time `at`."""
+        b = VideoLayer(file=file, at=max(0.0, at), id=self._free_id("b", {x.id for x in self.videos}), **kw)
+        self.videos.append(b)
+        self.videos.sort(key=lambda x: x.at)
+        return b
+
+    def video(self, bid: str) -> VideoLayer:
+        for b in self.videos:
+            if b.id == bid:
+                return b
+        raise KeyError(bid)
 
     def image(self, iid: str) -> ImageLayer:
         for m in self.images:
