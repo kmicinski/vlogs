@@ -878,4 +878,36 @@ def drop_take(p: Project, file: str, keep: str = "") -> list[str]:
         return []
     gone = [v.id for v in p.voiceovers if v.kind == "voice" and v.file == file and v.id != keep]
     p.voiceovers = [v for v in p.voiceovers if v.id not in gone]
+    p.videos = [b for b in p.videos if b.take != file]         # ... and the pictures of him recorded with it
     return gone
+
+
+def punch_videos(p: Project, a: float, b: float) -> int:
+    """A narration take recorded over timeline [a, b] also replaces the camera pictures of earlier takes there
+    (video layers with a `take`: Kris on screen while he said the words that are now gone): each is trimmed to
+    end at `a` / start at `b`, split around the stretch, or removed. Other videos over the video are not touched.
+    Returns how many were changed."""
+    n = 0
+    if b - a <= 1e-3:
+        return n
+    for x in list(p.videos):
+        if not x.take:
+            continue
+        span = video_span(p, x)
+        if span is None or span[1] <= a + 1e-3 or span[0] >= b - 1e-3:
+            continue
+        n += 1
+        left, right = a - span[0], span[1] - b
+        spd = x.speed or 1.0
+        if left <= MIN_PIECE and right <= MIN_PIECE:
+            p.videos = [y for y in p.videos if y.id != x.id]
+        elif left > MIN_PIECE and right > MIN_PIECE:
+            split_video(p, x, b)
+            x.src_out = round(x.src_in + left * spd, 3)
+        elif left > MIN_PIECE:
+            x.src_out = round(x.src_in + left * spd, 3)
+        else:
+            x.src_in = round(x.src_in + (b - span[0]) * spd, 3)
+            x.at = round(b, 3)
+    p.videos.sort(key=lambda y: y.at)
+    return n

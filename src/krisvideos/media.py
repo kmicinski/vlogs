@@ -822,3 +822,38 @@ def sort_by_capture_time(p: Project, rels: list[str]) -> list[str]:
         except Exception:
             return ("", rel)
     return sorted(rels, key=key)
+
+
+def audio_offset(a: Path, b: Path, expect: float = 0.0, slack: float = 0.4, window: float = 30.0) -> float | None:
+    """`lag` such that time t of file `a` is time t + lag of file `b`, found by cross-correlating their sound:
+    two recorders running on the same microphone (the narration, and the camera with its own copy of the sound),
+    started a moment apart. `expect` is the rough answer (what the page measured); the search stays within
+    `slack` of it, so a steady beat cannot lock onto the wrong period. None when either has no sound or the match
+    is weak (silence): the caller keeps its own estimate."""
+    import numpy as np
+    sr = 8000
+
+    def pcm(f: Path, start: float):
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.3f}", "-t", f"{window + slack:.2f}", "-i", str(f), "-vn",
+                            "-map", "0:a:0", "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"], capture_output=True)
+        return np.frombuffer(r.stdout, dtype=np.float32) if r.returncode == 0 else np.zeros(0, dtype=np.float32)
+    try:
+        x, y = pcm(a, max(0.0, -expect)), pcm(b, max(0.0, expect))       # both from the same moment, as far as `expect` knows
+        n = min(len(x), len(y))
+        if n < sr:                                   # under a second of sound in common
+            return None
+        x, y = x[:n] - x[:n].mean(), y[:n] - y[:n].mean()
+        ex, ey = float(np.dot(x, x)), float(np.dot(y, y))
+        if ex < 1e-6 or ey < 1e-6:
+            return None
+        size = 1 << int(np.ceil(np.log2(2 * n)))
+        cc = np.fft.irfft(np.fft.rfft(y, size) * np.conj(np.fft.rfft(x, size)), size)      # cc[k] = sum x[t] * y[t + k]
+        m = int(slack * sr)
+        lags = np.concatenate([np.arange(0, m + 1), np.arange(-m, 0)])
+        vals = np.concatenate([cc[:m + 1], cc[-m:]])
+        k = int(np.argmax(vals))
+        if vals[k] / (ex * ey) ** 0.5 < 0.3:
+            return None
+        return expect + float(lags[k]) / sr
+    except Exception:
+        return None

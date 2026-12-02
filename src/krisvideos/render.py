@@ -851,7 +851,13 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = hw.DEFAULT_HDR_M
             chain.append(_hdr_chain(hdr_mode, fw, fh).rstrip(","))
             if blens:
                 chain.append(blens)
-        if b.fit == "cover":
+        # in a frame on the picture (him in a corner while the footage plays), or over the whole of it
+        bx = by = 0
+        boxed = b.box is not None
+        if boxed:
+            bx, by, bw_, bh_ = pip_rect(Pip(src=b.file, box=b.box, fit="cover", shape=b.shape), binfo, W, H)
+            chain.append(f"scale={bw_}:{bh_}:force_original_aspect_ratio=increase:flags=bicubic,crop={bw_}:{bh_}")
+        elif b.fit == "cover":
             chain.append(f"scale={W}:{H}:force_original_aspect_ratio=increase:flags=bicubic,crop={W}:{H}")
         else:
             chain.append(f"scale={fw}:{fh}:flags=bicubic")
@@ -867,19 +873,37 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = hw.DEFAULT_HDR_M
         chain.append(f"setsar=1,format=yuv420p,trim=duration={ldur + 0.25:.3f},setpts=PTS-STARTPTS,"
                      f"fps={FPS},tpad=stop={nf}:stop_mode=clone,trim=end_frame={nf},fps={FPS}")
         fd = min(b.fade, (end_abs - b.at) / 3)
+        fades = []
         if fd > 0.02:              # a dissolve in / out, only at the layer's own ends (not where a window cuts it)
-            fades = []
             if b.at >= t0 - 1e-3:
                 fades.append(f"fade=t=in:st=0:d={fd:.3f}:alpha=1")
             if end_abs <= t1 + 1e-3:
                 fades.append(f"fade=t=out:st={max(0.0, ldur - fd):.3f}:d={fd:.3f}:alpha=1")
-            if fades:
-                chain.append("format=yuva420p," + ",".join(fades))
-        chain.append(f"settb=AVTB,setpts=PTS+{(fa - 0.4) / FPS:.6f}/TB")
-        filters.append(f"[{kb}:v]{','.join(chain)}[bl{n}]")
+        shift = f"settb=AVTB,setpts=PTS+{(fa - 0.4) / FPS:.6f}/TB"
         # (eof_action=repeat: at the layer's end ffmpeg's framesync drops a `pass` input one tick after its last
         # stamp, i.e. before the output frame that belongs to it; `enable` is what ends the layer)
-        filters.append(f"[{V}][bl{n}]overlay=0:0:eof_action=repeat:enable='between(t,{(fa - 0.5) / FPS:.5f},{(fb - 0.5) / FPS:.5f})'[Vbl{n}]")
+        on = f"eof_action=repeat:enable='between(t,{(fa - 0.5) / FPS:.5f},{(fb - 0.5) / FPS:.5f})'"
+        if boxed:                  # rounded corners (a mask) and a soft shadow under it, like an inset's
+            radius = max(2, int(min(W, H) * 0.02))
+            if b.shape in ("round", "circle"):
+                km = add_input(["-loop", "1", "-framerate", str(FPS), "-t", f"{ldur:.3f}",
+                                "-i", str(titles.render_pip_mask(p.cache_dir, bw_, bh_, b.shape, radius))])
+                filters.append(f"[{kb}:v]{','.join(chain)}[blv{n}]")
+                filters.append(f"[{km}:v]format=gray,fps={FPS}[blm{n}]")
+                filters.append(f"[blv{n}][blm{n}]alphamerge{''.join(',' + x for x in fades)},{shift}[bl{n}]")
+            else:
+                filters.append(f"[{kb}:v]{','.join(chain)},format=yuva420p{''.join(',' + x for x in fades)},{shift}[bl{n}]")
+            ks = add_input(["-loop", "1", "-framerate", str(FPS), "-t", f"{ldur:.3f}",
+                            "-i", str(titles.render_pip_shadow(p.cache_dir, W, H, bx, by, bw_, bh_, b.shape, radius))])
+            filters.append(f"[{ks}:v]format=yuva420p,fps={FPS}{''.join(',' + x for x in fades)},{shift}[bls{n}]")
+            filters.append(f"[{V}][bls{n}]overlay=0:0:{on}[Vbs{n}]")
+            V = f"Vbs{n}"
+        else:
+            if fades:
+                chain.append("format=yuva420p," + ",".join(fades))
+            chain.append(shift)
+            filters.append(f"[{kb}:v]{','.join(chain)}[bl{n}]")
+        filters.append(f"[{V}][bl{n}]overlay={bx}:{by}:{on}[Vbl{n}]")
         V = f"Vbl{n}"
 
     # pictures over the video (the images track), stacked in list order, each fading in and out

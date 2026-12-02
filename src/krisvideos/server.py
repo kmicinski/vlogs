@@ -535,6 +535,7 @@ def create_app(cfg: Config) -> FastAPI:
             dur = (b0 - a0) / max(0.01, b.speed)
             videos.append(b.to_dict() | {
                 "id": b.id, "file": b.file, "at": b.at, "in": a0, "out": b0, "speed": b.speed, "volume": b.volume, "fit": b.fit,
+                "box": list(b.box) if b.box else None, "shape": b.shape, "take": b.take,
                 "fade": b.fade, "duration": dur, "end": b.at + dur, "file_duration": fdur,
                 "media": binfo.to_dict() if binfo else None, "missing": binfo is None,
                 "proxy_url": proxy_url(p, Path(b.file).name) if st["proxy"] else (media_url(p, b.file) if media.browser_playable(binfo) else None),
@@ -1113,6 +1114,20 @@ def create_app(cfg: Config) -> FastAPI:
                 media._pool.submit(lambda: media.measure_loudness(p.resolve(b.file), p.cache_dir, b.channel))
         if "fit" in body:
             b.fit = "cover" if body["fit"] == "cover" else "contain"
+        if "layout" in body:              # "full" = the whole frame, "corner:br" = in a frame in that corner
+            lay_, _, pos = str(body["layout"] or "full").partition(":")
+            if lay_ == "full":
+                b.box = None
+            else:
+                try:
+                    binfo = probe(p.resolve(b.file), p.cache_dir)
+                    aspect = binfo.height / binfo.width if binfo.width and binfo.height else 9 / 16
+                    L = render.compute_layout(p)
+                    b.box = edits.pip_anchor_box(0.42 if lay_ == "corner-large" else 0.3, pos or "br", aspect, (L.width, L.height))
+                except Exception as e:
+                    raise HTTPException(400, str(e))
+        if "box" in body:
+            b.box = box4(body["box"]) if body["box"] else None
         if "fade" in body:
             b.fade = max(0.0, min(5.0, float(body["fade"] or 0.0)))
         if "note" in body:
@@ -1346,6 +1361,15 @@ def create_app(cfg: Config) -> FastAPI:
                 pip_rel = media.ingest_recording(p, ppart, "clip", f"{m['id']}-{pm.get('name') or 'pip'}", container=pm.get("ext", "webm"))
             except Exception as e:
                 print(f"[record] inset stream of {m['id']} could not be converted: {e}")
+        # a narration take with the camera running (the voice recorder's scenes): the camera's stream is kept only
+        # when he switched to a scene that shows him
+        scenes = sorted(([max(0.0, float(t)), str(sc)] for t, sc in (m.get("scenes") or [])), key=lambda e: e[0])
+        cam_rel = None
+        if pm and m["kind"] == "voiceover" and ppart.exists() and ppart.stat().st_size >= 1000 and any(sc != "footage" for _, sc in scenes):
+            try:
+                cam_rel = media.ingest_recording(p, ppart, "clip", f"{m['id']}-cam", container=pm.get("ext", "webm"))
+            except Exception as e:
+                print(f"[record] camera stream of {m['id']} could not be converted: {e}")
         p = load(p.name)
         marks = sorted(max(0.0, float(t)) for t in m.get("markers") or [])
         punched = None
@@ -1362,6 +1386,36 @@ def create_app(cfg: Config) -> FastAPI:
                     punched = edits.punch_in(p, at0, at0 + (vo.src_out if vo.src_out is not None else fd), keep=new_id,
                                              file_duration=lambda r: file_duration(p, r))
                     punched["redone"] = redone
+                    edits.punch_videos(p, at0, at0 + (vo.src_out if vo.src_out is not None else fd))   # his picture goes with his words
+            if cam_rel and fd:
+                # scenes → videos over the video: where he switched to himself, the camera covers the picture (or
+                # sits in a corner) for exactly that stretch, in step with the words (the two recorders started a
+                # moment apart: measured from their sound, else as the page reported it)
+                length = vo.src_out if vo.src_out is not None else fd
+                d = float(pm.get("offset") or 0.0)          # seconds the camera started after the microphone
+                lag = media.audio_offset(p.resolve(rel), p.resolve(cam_rel), expect=-d)
+                if lag is not None:
+                    d = -lag
+                try:
+                    cinfo = probe(p.resolve(cam_rel), p.cache_dir)
+                    aspect = cinfo.height / cinfo.width if cinfo.width and cinfo.height else 9 / 16
+                    lay = render.compute_layout(p)
+                    canvas = (lay.width, lay.height)
+                except Exception:
+                    aspect, canvas = 9 / 16, (1920, 1080)
+                evs = scenes if scenes and scenes[0][0] <= 0.05 else [[0.0, "footage"]] + scenes
+                shown = 0
+                for i, (t, sc) in enumerate(evs):
+                    a, b = min(t, length), min(evs[i + 1][0] if i + 1 < len(evs) else length, length)
+                    if sc == "footage" or b - a < 0.3:
+                        continue
+                    layer = p.add_video(cam_rel, round(at0 + a, 3), src_in=round(max(0.0, a - d), 3), src_out=round(max(0.1, b - d), 3),
+                                        fit="cover", cam=str(m.get("cam") or ""), take=rel)
+                    if sc == "corner":
+                        layer.box = edits.pip_anchor_box(0.3, str(pm.get("pos") or "br"), aspect, canvas)
+                    shown += 1
+                if not shown:                               # every switch was a slip: nothing uses the camera's file
+                    p.resolve(cam_rel).unlink(missing_ok=True)
             if marks:   # markers dropped while narrating go on the clips that were playing at the time
                 try:
                     layout = render.compute_layout(p)
@@ -1413,6 +1467,8 @@ def create_app(cfg: Config) -> FastAPI:
         out = {"added": rel, "id": new_id, "markers": len(marks), "project": project_json(p)}
         if m["kind"] == "voiceover" and m.get("punch"):
             out["punched"] = punched
+        if m["kind"] == "voiceover" and cam_rel:
+            out["cuts"] = sum(1 for b in p.videos if b.take == rel)
         return out
 
     @app.post("/api/projects/{name}/record/start")
@@ -1434,7 +1490,7 @@ def create_app(cfg: Config) -> FastAPI:
             pmime = str(pb.get("mime") or mime)
             m["pip"] = {"name": str(pb.get("name") or "pip"), "mime": pmime, "ext": "mp4" if "mp4" in pmime else "webm",
                         "box": pb.get("box") or None, "fit": pb.get("fit") or "cover", "shape": pb.get("shape") or "round",
-                        "offset": 0.0, "bytes": 0, "seq": 0}
+                        "offset": 0.0, "bytes": 0, "seq": 0, "pos": str(pb.get("pos") or "br")}
             (rec_dir(p) / f"{rid}.pip.part").write_bytes(b"")
         rec_save_manifest(p, m)
         return {"id": rid}
@@ -1489,6 +1545,17 @@ def create_app(cfg: Config) -> FastAPI:
         m["markers"] = sorted(set((m.get("markers") or []) + [round(max(0.0, float(body["t"])), 3)]))
         rec_save_manifest(p, m)
         return {"n": len(m["markers"])}
+
+    @app.post("/api/projects/{name}/record/{rid}/scene")
+    def record_scene(name: str, rid: str, body: dict):
+        """The scene switched while narrating with the camera on ({t: seconds into the take, scene: footage | me |
+        corner}). Saved right away, like markers, so a recovered take keeps its cuts to the camera."""
+        p = load(name)
+        m = rec_manifest(p, rid)
+        sc = str(body.get("scene") or "footage")
+        m["scenes"] = (m.get("scenes") or []) + [[round(max(0.0, float(body.get("t") or 0)), 3), sc if sc in ("footage", "me", "corner") else "footage"]]
+        rec_save_manifest(p, m)
+        return {"n": len(m["scenes"])}
 
     @app.get("/api/projects/{name}/recordings")
     def recordings_pending(name: str):

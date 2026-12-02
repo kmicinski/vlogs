@@ -490,7 +490,10 @@ const VP = (() => {
       setSrc(el, top.proxy_url || top.src_url);
       const f = Math.min(top.fade || 0, top.duration / 3), off = t - top.at;
       el.classList.remove('hidden'); el.style.opacity = f > 0.02 ? clamp(Math.min(off / f, (top.end - t) / f), 0, 1) : 1;
-      el.style.objectFit = top.fit === 'cover' ? 'cover' : 'contain';
+      el.classList.toggle('boxed', !!top.box);
+      if (top.box) { const [W, H] = canvasWH(), cr = $('#canvas').getBoundingClientRect(); boxStyle(el, top.box, W, H, pipAspect(top.media), top.shape); el.style.borderRadius = top.shape === 'circle' ? '50%' : top.shape === 'rect' ? '0' : `${Math.round(Math.min(cr.width, cr.height) * 0.02)}px`; }
+      else { el.style.left = el.style.top = el.style.width = el.style.height = el.style.borderRadius = ''; }
+      el.style.objectFit = top.fit === 'cover' || top.box ? 'cover' : 'contain';
       el.muted = !(top.volume > 0) || !playing || spd > MUTE_ABOVE;
       el.volume = clamp((top.volume || 0) * gainFactor(top), 0, 1);
       lensApply(el, top.lens_effective, top.fit === 'cover' ? 'cover' : 'contain');
@@ -882,7 +885,7 @@ function renderV2Lane() {
     const w = place(b.at, b.end); d.style.top = `${(rows.length - 1 - rowOf.get(b.id)) * ROW}px`;
     const m = b.media || {}, ar = m.width && m.height ? m.width / m.height : 16 / 9, n = clamp(Math.ceil(w / (V2_H * ar)), 1, 60);
     const strip = b.proxy_url ? `<img class="strip" src="/api/projects/${P.name}/strip?v=2&src=${encodeURIComponent(b.file)}&start=${b.in}&end=${b.out}&n=${n}&h=${V2_H}" draggable="false">` : (b.thumb_url ? `<img class="strip" src="${b.thumb_url}" draggable="false">` : '');
-    const flags = `${(b.speed || 1) !== 1 ? ' ' + fmtSpeed(b.speed) : ''}${b.volume > 0 ? ' ♪' : ''}`;
+    const flags = `${(b.speed || 1) !== 1 ? ' ' + fmtSpeed(b.speed) : ''}${b.volume > 0 ? ' ♪' : ''}${b.box ? ' ◲' : ''}${b.take ? ' · you' : ''}`;
     d.innerHTML = `${strip}<span class="meta">${fmt(b.duration)}${flags}</span><div class="eh l"></div><div class="eh r"></div>`;
     d.title = `${b.file.replace(/^clips\//, '')} · ${fmt(b.duration)}${flags} · over the video: drag to move it, drag an end to trim it, B puts it into the main track`;
     dragOn(d, {
@@ -956,11 +959,12 @@ function overKey() {
 }
 function renderVideoInspector(el, b, close) {
   const zone = speedZone(b);
-  el.innerHTML = `<h3>Over the video <span class="sub" title="${esc(b.file)}">${esc(b.file.replace(/^clips\//, ''))}</span> ${close}</h3><div class="muted" style="margin:-6px 0 12px">${fmt(b.duration)} · covers the picture; the main track's sound carries on</div>` +
+  el.innerHTML = `<h3>${b.take ? 'You, on camera' : 'Over the video'} <span class="sub" title="${esc(b.file)}">${esc(b.file.replace(/^clips\//, ''))}</span> ${close}</h3><div class="muted" style="margin:-6px 0 12px">${fmt(b.duration)} · covers the picture; the main track's sound carries on</div>` +
     field('Starts at', `<div class="inline"><input type="text" id="bAt" value="${fmt(b.at, 2)}"><button class="link" id="bAtPh" title="move it to the playhead">← playhead</button></div>`) +
     field('In → out (in the clip)', `<div class="inline"><input type="text" id="bIn" value="${fmt(b.in || 0, 2)}"><span class="muted">→</span><input type="text" id="bOut" value="${fmt(b.out || 0, 2)}"></div>`) +
     field('Speed', speedControl('bSpeed', b.speed || 1) + (zone === 'slow' ? `<span class="speedwarn">⚠ Slow to export at ${fmtSpeed(b.speed)}. <button class="link" id="bQuick">Use ${fmtSpeed(b.smooth_speed)}</button> — just as smooth.</span>` : '')) +
     field('Its own sound', `<div class="inline"><input type="range" id="bVol" min="0" max="1.5" step="0.05" value="${b.volume || 0}"><span class="muted" id="bVolLbl">${b.volume > 0 ? Math.round(b.volume * 100) + '%' : 'off'}</span></div>`) +
+    field('Where', `<select id="bLayout">${[['full', 'The whole picture'], ['corner:br', 'In a frame, bottom right'], ['corner:bl', 'In a frame, bottom left'], ['corner:tr', 'In a frame, top right'], ['corner:tl', 'In a frame, top left']].map(([x, l]) => `<option value="${x}" ${x === (b.box ? 'corner:' + ((b.box[1] > 0.5 ? 'b' : 't') + (b.box[0] > 0.5 ? 'r' : 'l')) : 'full') ? 'selected' : ''}>${l}</option>`).join('')}</select>`) +
     field('Picture', `<select id="bFit"><option value="contain" ${b.fit !== 'cover' ? 'selected' : ''}>Whole picture</option><option value="cover" ${b.fit === 'cover' ? 'selected' : ''}>Fill the frame (crop)</option></select>`) +
     field('Comes and goes with', `<select id="bFade">${[[0, 'a cut'], [0.25, 'a quick dissolve (¼ s)'], [0.5, 'a dissolve (½ s)'], [1, 'a slow dissolve (1 s)']].map(([x, l]) => `<option value="${x}" ${Math.abs((b.fade || 0) - x) < 0.01 ? 'selected' : ''}>${l}</option>`).join('')}</select>`) +
     `<div class="sep"></div><div class="actions"><button class="link" id="bSplit" title="Split this video at the playhead into two pieces that play on from each other">✂ Split at playhead</button><button class="link" id="bDrop" title="Put it into the main track at the time it starts: what is under it comes after it (B)">⬇ Into the main track</button><span class="spacer"></span><button class="link danger" id="bDel" title="⌫">Delete</button></div>`;
@@ -975,6 +979,7 @@ function renderVideoInspector(el, b, close) {
   $('#bVol').oninput = e => { $('#bVolLbl').textContent = +e.target.value > 0 ? Math.round(e.target.value * 100) + '%' : 'off'; };
   $('#bVol').onchange = e => patch({ volume: +e.target.value });
   $('#bFit').onchange = e => patch({ fit: e.target.value });
+  $('#bLayout').onchange = e => patch({ layout: e.target.value });
   $('#bFade').onchange = e => patch({ fade: +e.target.value });
   $('#bSplit').onclick = () => splitB(b);
   $('#bDrop').onclick = () => dropB(b.id);

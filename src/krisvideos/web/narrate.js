@@ -22,6 +22,7 @@ const NR = {
   open: false, stream: null, ctx: null, meter: null, raf: 0, state: 'idle',  // idle | count | starting | rec | listen
   take: null, last: null, n: 0, finishQ: Promise.resolve(), saving: 0, pendingP: null, countTimer: 0, countResolve: null,
   listenEnd: null, pick: null, pickSig: '', key: '', proj: '',
+  cam: null, scene: 'footage', camOpening: null,       // scenes: the camera's stream and what the vlog shows while he talks
 };
 const NR_COUNT_BEAT = 0.7;      // seconds per count-in beat
 const NR_MIN_TAKE = 0.6;        // seconds: anything shorter is a slip of the finger
@@ -86,9 +87,11 @@ async function openNarrate() {
     seek(first ? first.placed.start : 0, true);
   }
   requestAnimationFrame(() => VP.fitCanvas());
+  NR.scene = 'footage'; nrPaintScenes();
   nrPaint(true);
   cancelAnimationFrame(NR.raf); NR.raf = requestAnimationFrame(nrTick);
   await nrOpenMic();
+  if (NR.open && lsGet('kv.narrCam', '0') === '1') nrOpenCam().then(nrPaintScenes);     // he uses scenes: have the camera ready
 }
 // Leaving is instant. A take in progress ends here and is kept (it finishes saving in the background).
 function closeNarrate() {
@@ -96,7 +99,7 @@ function closeNarrate() {
   if (NR.state === 'rec') nrStop(); else if (NR.state === 'count' || NR.state === 'starting') nrCancel();
   nrStopListen();
   NR.open = false;
-  cancelAnimationFrame(NR.raf); nrCloseMic();
+  cancelAnimationFrame(NR.raf); nrCloseMic(); nrCloseCam(); NR.scene = 'footage';
   LIVE.forceLive = false;
   $('#voBar').classList.add('hidden'); $('#narrateBtn').classList.remove('on');
   $('#voSpan').classList.add('hidden'); $('#voLive').classList.add('hidden');
@@ -111,6 +114,72 @@ function nrWire() {
   $('#voMore').onclick = e => { e.currentTarget.blur(); nrMore(); };
   $('#voMic').onchange = e => { lsSet('kv.mic', e.target.value); e.target.blur(); nrOpenMic(); };
   $('#voLast').onclick = () => { if (NR.last && !nrBusy()) { nrStopListen(); seek(NR.last.at, true); } };
+  $('#voScenes').onclick = e => { const b = e.target.closest('[data-sc]'); if (b) { b.blur(); nrScene(b.dataset.sc); } };
+}
+
+// ------------------------------------------------------------------ scenes: what the vlog shows while he talks
+// Footage (the timeline as it is: the status quo), Me (the camera fills the picture), Me in the corner (the
+// camera in a frame over the footage). Switch any time with the buttons or 1 / 2 / 3, also in the middle of a
+// take: the camera is recorded along with the voice, every switch is logged (record/{id}/scene), and when the
+// take is saved each stretch that showed him becomes a video over the video (V2) in step with his words.
+const NR_SCENES = [['footage', 'Footage', 'The vlog as it is: your voice over the clips'], ['me', 'Me', 'Cut to the camera: you fill the picture while you talk'], ['corner', 'Me in the corner', 'The camera in a frame over the footage']];
+async function nrOpenCam() {
+  if (NR.cam) return NR.cam;
+  if (NR.camOpening) return NR.camOpening;
+  const want = lsGet('kv.cam', '');
+  const video = { deviceId: want ? { exact: want } : undefined, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } };
+  NR.camOpening = (async () => {
+    let st = null;
+    try { st = await navigator.mediaDevices.getUserMedia({ video }); }
+    catch (e) { try { st = await navigator.mediaDevices.getUserMedia({ video: true }); } catch (e2) { toast('Camera: ' + e2.message, true); } }
+    NR.camOpening = null;
+    if (st && !NR.open) { st.getTracks().forEach(t => t.stop()); return null; }
+    NR.cam = st;
+    if (st) {
+      lsSet('kv.narrCam', '1');
+      const v = $('#voCam'); v.srcObject = st; v.play().catch(() => { });
+      st.getVideoTracks()[0].onended = () => { nrCloseCam(); if (NR.scene !== 'footage') nrScene('footage'); flashWarn('⚠ Camera disconnected', 'Back to the footage'); };
+    }
+    return st;
+  })();
+  return NR.camOpening;
+}
+function nrCloseCam() {
+  if (NR.cam) { NR.cam.getTracks().forEach(t => t.stop()); NR.cam = null; }
+  const v = $('#voCam'); if (v) { v.srcObject = null; v.classList.add('hidden'); }
+}
+const nrCamLabel = () => { const t = NR.cam && NR.cam.getVideoTracks()[0]; return (t && t.label) || ''; };
+async function nrScene(sc) {
+  if (!NR.open || NR.state === 'listen') return;
+  if (sc !== 'footage' && !NR.cam) { await nrOpenCam(); if (!NR.cam || !NR.open) return nrPaintScenes(); }
+  if (sc === NR.scene) return nrPaintScenes();
+  NR.scene = sc;
+  const take = NR.take;
+  if (NR.state === 'rec' && take && take.wall) {
+    nrCamRecord(take);                                   // (the camera may only just have been opened)
+    const t = +((performance.now() - take.wall) / 1000).toFixed(3);
+    take.scenes.push([t, sc]); if (sc !== 'footage') take.shown = true;
+    take.queue = take.queue.then(() => api('POST', `/api/projects/${take.proj}/record/${take.session}/scene`, { t, scene: sc }).catch(() => { }));
+  }
+  nrPaintScenes();
+}
+function nrPaintScenes() {
+  const host = $('#voScenes'); if (!host) return;
+  host.innerHTML = NR_SCENES.map(([k, label, tip], i) => `<button data-sc="${k}" class="${NR.scene === k ? 'on' : ''}" title="${tip} (${i + 1})"><kbd>${i + 1}</kbd>${label}</button>`).join('');
+  const v = $('#voCam'), show = NR.open && !!NR.cam && NR.scene !== 'footage' && NR.state !== 'listen';
+  v.classList.toggle('hidden', !show); v.classList.toggle('corner', NR.scene === 'corner');
+}
+// the camera's own recorder for a take: picture + the same microphone (the server lines the two files up by their sound)
+function nrCamRecord(take) {
+  if (take.camRec || !NR.cam || !NR.stream || take.cancelled) return;
+  let rec;
+  try { rec = new MediaRecorder(new MediaStream([...NR.cam.getVideoTracks(), ...NR.stream.getAudioTracks()]), { mimeType: take.camMime || undefined, videoBitsPerSecond: 8_000_000 }); }
+  catch (e) { console.warn('camera recorder', e); return; }
+  take.camRec = rec; take.cseq = 0;
+  take.camDone = new Promise(res => { rec.onstop = res; });
+  rec.ondataavailable = e => { if (!e.data.size || take.cancelled) return; const seq = take.cseq++; take.queue = take.queue.then(() => nrChunk(take, seq, e.data, 0, 'pip')); };
+  rec.onstart = () => { const d = +((performance.now() - take.wall) / 1000).toFixed(3); take.queue = take.queue.then(() => api('POST', `/api/projects/${take.proj}/record/${take.session}/sync`, { offset: d }).catch(() => { })); };
+  rec.start(500);
 }
 
 // ------------------------------------------------------------------ microphone + meter
@@ -226,10 +295,10 @@ async function nrRecord(tgt = nrTarget(), replaces = '') {
   if (from >= total() - 0.3) return toast('The playhead is at the end of the vlog: put it where the narration should start');
   stop(); seek(from, true);
   const mime = pickMime('voiceover');
-  const take = { proj: P.name, at: from, until, key: tgt.key, replaces, mime, seq: 0, bytes: 0, failed: 0, queue: Promise.resolve(), session: null, n: ++NR.n, cancelled: false, marks: 0 };
+  const take = { proj: P.name, at: from, until, key: tgt.key, replaces, mime, seq: 0, bytes: 0, failed: 0, queue: Promise.resolve(), session: null, n: ++NR.n, cancelled: false, marks: 0, scenes: [], shown: false, camMime: pickMime('clip') };
   NR.take = take;
   // open the session during the count-in so the take starts the moment the count ends
-  const started = api('POST', `/api/projects/${take.proj}/record/start`, { kind: 'voiceover', at: from, mime, mic: nrMicLabel(), punch: true, until, replaces })
+  const started = api('POST', `/api/projects/${take.proj}/record/start`, { kind: 'voiceover', at: from, mime, mic: nrMicLabel(), punch: true, until, replaces, cam: nrCamLabel(), pip: { name: 'cam', mime: take.camMime, pos: lsGet('kv.recPos', 'br') } })
     .then(r => { take.session = r.id; return r.id; });
   const drop = () => started.then(id => take.queue.then(() => api('DELETE', `/api/projects/${take.proj}/recordings/${id}`))).catch(() => { });
   if (nrCountIn()) {
@@ -248,6 +317,9 @@ async function nrRecord(tgt = nrTarget(), replaces = '') {
   rec.onstart = () => {           // the picture starts with the first recorded sample: the layer's `at` is where it started
     if (take.cancelled) { if (rec.state === 'recording') rec.stop(); return; }
     take.wall = performance.now();
+    take.scenes = [[0, NR.scene]]; take.shown = NR.scene !== 'footage';
+    if (take.shown) take.queue = take.queue.then(() => api('POST', `/api/projects/${take.proj}/record/${take.session}/scene`, { t: 0, scene: NR.scene }).catch(() => { }));
+    nrCamRecord(take);
     LIVE.noVoice = LIVE.duck = true;      // the narration already there stays silent, clip sound ducks as it will in the mix
     seek(take.at, true); play();
     NR.state = 'rec'; nrPaint(true);
@@ -267,9 +339,9 @@ function nrCount() {
     NR.countResolve = done; step();
   });
 }
-async function nrChunk(take, seq, blob, attempt = 0) {
-  try { const r = await api('POST', `/api/projects/${take.proj}/record/${take.session}/chunk?seq=${seq}&track=main`, blob); take.bytes = r.bytes; take.failed = 0; }
-  catch (e) { if (attempt < 5 && e.status !== 409 && !take.cancelled) { await new Promise(r => setTimeout(r, 500 * (attempt + 1))); return nrChunk(take, seq, blob, attempt + 1); } take.failed++; }
+async function nrChunk(take, seq, blob, attempt = 0, track = 'main') {
+  try { const r = await api('POST', `/api/projects/${take.proj}/record/${take.session}/chunk?seq=${seq}&track=${track}`, blob); if (track === 'main') { take.bytes = r.bytes; take.failed = 0; } }
+  catch (e) { if (attempt < 5 && e.status !== 409 && !take.cancelled) { await new Promise(r => setTimeout(r, 500 * (attempt + 1))); return nrChunk(take, seq, blob, attempt + 1, track); } if (track === 'main') take.failed++; }
 }
 // The take ends here and is kept; the playhead stays where the words stopped. `atEnd`: it reached the end of
 // its stretch — the microphone runs on a moment (the recorder's file lags the clock by a few hundredths) and
@@ -277,7 +349,7 @@ async function nrChunk(take, seq, blob, attempt = 0) {
 function nrStop(atEnd = false) {
   const take = NR.take;
   if (NR.state !== 'rec' || !take) return;
-  const rec = take.rec, halt = () => { if (rec.state === 'recording') rec.stop(); };
+  const rec = take.rec, halt = () => { if (take.camRec && take.camRec.state === 'recording') take.camRec.stop(); if (rec.state === 'recording') rec.stop(); };
   if (atEnd) setTimeout(halt, NR_TAIL * 1000); else halt();
   stop();
   if (atEnd) seek(take.until, true);
@@ -295,6 +367,7 @@ function nrCancel() {
   clearTimeout(NR.countTimer);
   const was = NR.state; NR.take = null; NR.state = 'idle';
   if (NR.countResolve) NR.countResolve(false);
+  if (take.camRec && take.camRec.state === 'recording') take.camRec.stop();
   if (take.rec && take.rec.state === 'recording') take.rec.stop();
   if (was === 'rec') { stop(); LIVE.noVoice = LIVE.duck = false; seek(take.at, true); }
   nrPaint(true);
@@ -302,6 +375,7 @@ function nrCancel() {
 const nrEnd = () => (NR.state === 'rec' ? nrStop() : nrCancel());     // Space / N / Esc / the button during a take
 async function nrFinish(take) {
   try {
+    if (take.camDone) await Promise.race([take.camDone, new Promise(r => setTimeout(r, 3000))]);     // the camera's last chunk is in the queue
     await take.queue;
     if (take.secs < NR_MIN_TAKE || take.bytes < 1000) {
       await api('DELETE', `/api/projects/${take.proj}/recordings/${take.session}`).catch(() => { });
@@ -312,7 +386,8 @@ async function nrFinish(take) {
     const r = await api('POST', `/api/projects/${take.proj}/record/${take.session}/finish`);
     take.id = r.id; take.file = r.added; take.punched = r.punched;
     const lay = (r.project.voiceovers || []).find(v => v.id === r.id); take.dur = lay ? lay.duration : take.secs;
-    const rep = r.punched && r.punched.seconds > 0.05 ? ` · replaced ${fmt(r.punched.seconds)} of earlier narration` : '';
+    const rep = (r.punched && r.punched.seconds > 0.05 ? ` · replaced ${fmt(r.punched.seconds)} of earlier narration` : '') + (r.cuts ? ` · ${r.cuts} cut${r.cuts > 1 ? 's' : ''} to you` : '');
+    take.cuts = r.cuts || 0;
     if (!NR.open) toast(`${take.replaces ? 'Take redone' : 'Take saved'} · ${fmt(take.dur)} at ${fmt(take.at)}${rep}`);   // open: the strip says it (#voLast)
     nrApply(r.project);
   } catch (e) {
@@ -453,6 +528,7 @@ async function nrMore() {
   popover(anchor, [
     { label: 'Count in 3-2-1 before a take', k: on('kv.narrCount') ? 'on' : 'off', sel: on('kv.narrCount'), fn: flip('kv.narrCount') },
     { label: 'Show the note of the clip under the playhead', k: on('kv.narrNote') ? 'on' : 'off', sel: on('kv.narrNote'), fn: flip('kv.narrNote') },
+    ...(NR.cam ? [{ label: 'Turn the camera off', k: 'scenes', fn: () => { nrCloseCam(); NR.scene = 'footage'; lsSet('kv.narrCam', '0'); nrPaintScenes(); } }] : []),
     '-',
     { label: silent.length ? 'Go to the next clip without narration' : 'Every clip has narration', k: silent.length ? `${silent.length} left` : '', disabled: !silent.length, fn: nrNextSilent },
     { label: sug.length ? `Slow ${sug.length === 1 ? 'the timelapse that ends' : `the ${sug.length} timelapses that end`} before your words do` : 'Fit pictures to the voice', k: sug.length ? '' : 'nothing runs over', disabled: !sug.length, fn: () => nrFit() },
@@ -501,6 +577,7 @@ window.addEventListener('keydown', e => {
     if (k === 'n' && e.shiftKey) nrRedo();
     else if (k === ' ' || k === 'n' || k === 'Escape' || k === 'Enter') nrEnd();
     else if (k === 'm') nrMarker();
+    else if (k === '1' || k === '2' || k === '3') nrScene(NR_SCENES[+k - 1][0]);
     return;
   }
   if (sheetOpen() || $('#trimBox') || $('#fpResult') || (typeof PK !== 'undefined' && PK.open)) return;     // another surface has the keys
@@ -509,6 +586,7 @@ window.addEventListener('keydown', e => {
   if (NR.state === 'listen') { nrStopListen(); if (k === ' ' || k === 'l' || k === 'Escape') { e.preventDefault(); e.stopPropagation(); } return; }
   if (k === 'n') { if (!e.repeat) e.shiftKey ? nrRedo() : nrRecord(); }
   else if (k === 'l') nrListen();
+  else if (k === '1' || k === '2' || k === '3') nrScene(NR_SCENES[+k - 1][0]);
   else if (k === 'Escape') { if (!$('#popover').classList.contains('hidden')) closePopover(); else closeNarrate(); }
   else return;                                         // everything else is the editor's
   e.preventDefault(); e.stopPropagation();

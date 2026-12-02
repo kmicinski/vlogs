@@ -279,6 +279,10 @@ class VideoLayer:
     mic: str = ""
     cam: str = ""                   # the camera it was recorded with (lens correction), like a clip's
     lens: tuple | str | None = None
+    box: tuple | None = None        # in a frame on the picture (x, y, w, h fractions, like an inset); None = the whole frame
+    shape: str = "round"            # the frame's corners: round | rect | circle
+    take: str = ""                  # the narration take (its audio file) this picture was recorded with: Kris on camera
+                                    # while narrating (a "scene"); re-recording that stretch replaces it with the words
     id: str = ""
     note: str = ""
 
@@ -291,6 +295,7 @@ class VideoLayer:
                    fit=str(d.get("fit") or "contain"), fade=max(0.0, float(d.get("fade", 0.0) or 0.0)),
                    channel=ch if ch in CHANNELS else "auto", polish=polish_value(d.get("polish")), mic=str(d.get("mic") or ""),
                    cam=str(d.get("cam") or ""), lens=lens_value(d.get("lens")),
+                   box=box4(d.get("box")), shape=str(d.get("shape") or "round"), take=str(d.get("take") or ""),
                    id=str(d.get("id") or f"b{idx+1}"), note=str(d.get("note") or ""))
 
     def to_dict(self) -> dict:
@@ -319,6 +324,12 @@ class VideoLayer:
             d["lens"] = "off"
         elif isinstance(self.lens, tuple):
             d["lens"] = {"k1": round(self.lens[0], 4), "k2": round(self.lens[1], 4)}
+        if self.box:
+            d["box"] = box_dict(self.box)
+            if self.shape != "round":
+                d["shape"] = self.shape
+        if self.take:
+            d["take"] = self.take
         if self.note:
             d["note"] = self.note
         d["id"] = self.id
