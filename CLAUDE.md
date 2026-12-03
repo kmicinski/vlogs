@@ -213,7 +213,7 @@ could not start there ("now i can't actually insert myself past the end of the v
   no clips opens the strip at the end). Past the end there is no footage, so the picture is his camera whatever the
   scene (`nrAtEnd()`: `#voCam` full frame, black without a camera, "2 shows you"), and the camera's recorder now
   starts *before* the microphone's when the camera is open (`nrCamSync`, a negative `offset`), so his picture is
-  there from the first word. `finalize_recording` (server.py; `TAIL_MIN` 0.3 s): `head` = the part within the vlog,
+  there from the first word. `finalize_recording` (server/record.py; `TAIL_MIN` 0.3 s): `head` = the part within the vlog,
   `tail` = the rest. A take that **began at the end** with the camera on = one clip of him on the main track with
   its own sound (`made: "clip"`, no narration layer, the VO file is deleted): one thing to trim / split / move, the
   same thing Make clips produces. A take that **crossed** the end keeps his voice in one piece (the narration layer,
@@ -465,6 +465,36 @@ rounds to no frame. (2) ffmpeg 7.1's `adelay` stamps the silence it inserts with
 through `_delay(seconds)` = `adelay=…:all=1,asetpts=N/SR/TB`. Kind-clip layers also end at their out point
 (`atrim=duration`). Scratchpad tests: `test_vfr.py` (frame gaps / short footage, serial = parallel), `test_layers.py`
 (layer placement, raw and polished).
+
+## The server package (2026-12-03)
+`src/krisvideos/server/` is the web API (it was one 2,900-line `server.py` whose routes all lived inside a
+`create_app(cfg)` closure). Plain module-level routes on one `app`; nearly every mutating route is `p = load(name)` …
+`commit(p)` … `return project_json(p)`.
+
+| file | what is in it |
+|---|---|
+| `core.py` | what the routes share, no routes: `app`, `cfg`, `REMOTE`, `Job`/`JOBS`, `History`/`HISTORY`, `project_dir`/`load`/`peek`/`commit`, `project_json` (+ `pip_json`, `ai_json`, `state_sig`), `pairs_*`, `chrono_at`, `autocut_added`, `file_duration`, `start_render` |
+| `projects.py` | `/`, `/static`, `/media`, strips and waveforms, undo/redo, settings, the project list / new / rename / delete / yaml / PATCH, preview + render + jobs, files picked on the server's machine (`/api/uploads`, `/api/pick`) |
+| `timeline.py` | segments (`apply_patch`), group, reorder, title-at, split / cut / keep, V2 `videos`, pictures (`images`), `/frame` |
+| `footage.py` | import / upload / prepare, Immich, the day / week picker, the first pass, `on_analyzed` |
+| `record.py` | takes (`record/start` … `finish`, `finalize_recording`), voiceovers and unlink / link, narration fit + captions, camera pairing (`pair_check`, `/pair`) |
+| `sound.py` | songs and the library, music cues (`stings`) |
+| `calibration.py` | lens calibration sessions |
+
+- The modules register their routes when `server/__init__.py` imports them (footage first: `projects.py` calls its
+  `import_immich`). Paths that could answer the same request must stay in one module, in order.
+- `cfg` is one object, loaded in `core.py`; `create_app(cfg)` (what `serve` calls) copies the caller's settings onto it,
+  makes the vlogs folder and adds the `media.ON_LAND` / `ai.AFTER` hooks. The hooks are *not* added at import: the CLI
+  imports this package for `HISTORY` and must not start pairing or analyzing. The vlogs folder is always
+  `cfg.vlogs_path` (there is no `root`).
+- A route that is never exercised hides a missing name until someone clicks it: run pyflakes over the package after
+  moving code (`uv run --with pyflakes python -m pyflakes src/krisvideos/server`).
+- `dev/check.sh [BASE_REF]` runs one recorded session (`dev/golden.py`: every read view, ~90 API edits and the CLI on
+  a shadow copy of the real vlogs, then a vlog made in the sandbox from synthesized clips for everything that writes
+  media: imports, recorded takes, pictures, songs, pairing, the AI's cut, a preview render) against a commit and the
+  working tree, plus the page in headless Chromium, and prints what differs. A refactor must come out identical.
+  `KV_CHECK=<dir>` is its sandbox; ports 8791 / 8792; ~8 min. The shadow vlogs' `clips/` `audio/` `assets/` are links
+  to the real folders: never add a step there that writes media.
 
 ## Running on sonic (Linux server)
 Since 2026-11-26 the app is hosted on the `sonic` server and Kris uses it from the Mac in a browser window.

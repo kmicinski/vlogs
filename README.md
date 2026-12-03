@@ -310,7 +310,7 @@ vlog undo PROJ · vlog redo PROJ
 src/krisvideos/
   project.py   schema + YAML + timeline edits      render.py   ffmpeg graph builder / runner
   titles.py    Pillow title cards & captions       media.py    import, proxies, thumbnails
-  immich.py    Immich REST client                  server.py   FastAPI backend
+  immich.py    Immich REST client                  server/     FastAPI backend (one file per area)
   cli.py       `vlog`                              web/        the GUI (vanilla JS)
 scripts/make_app.py   builds dist/KrisVideos.app
 ```
