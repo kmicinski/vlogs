@@ -150,7 +150,9 @@ def shot_at(path: Path, cache_dir: Path | None = None, known: dict | None = None
             except OSError:
                 pass
     if known and known.get("shot"):
-        res = {"utc": known["shot"], "how": "immich", "device": known.get("device") or res.get("device", "")}
+        res = {"utc": known["shot"], "how": known.get("how") or "immich", "device": known.get("device") or res.get("device", "")}
+        if known.get("paired_from"):
+            res["paired_from"] = known["paired_from"]
     return _corrected(res, cfg)
 
 
@@ -170,8 +172,16 @@ def _shot_at(path: Path, st, cfg: Config) -> dict:
             t = t.replace(tzinfo=zone)          # an action camera's local clock, labelled UTC
         elif not t.tzinfo:
             t = t.replace(tzinfo=dt.timezone.utc)
+        if _clock_unset(t.astimezone(zone)):
+            return {"utc": _utc(t), "how": "clock", "device": device}      # the camera's clock was never set (Jan 1, just after midnight)
         return {"utc": _utc(t), "how": "metadata", "device": device}
     return {"utc": _utc(dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc)), "how": "file", "device": device}
+
+
+def _clock_unset(t: dt.datetime) -> bool:
+    """A camera that lost its clock starts again at midnight on January 1 (Kris's Sony on 2026-12-07 said 2026-01-01
+    00:02); anything before 2015 is the same story."""
+    return t.year < 2015 or (t.month == 1 and t.day == 1 and t.hour < 6)
 
 
 def _utc(t: dt.datetime) -> str:

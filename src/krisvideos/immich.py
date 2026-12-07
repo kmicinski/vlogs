@@ -93,6 +93,12 @@ class Immich:
             "checksum": a.get("checksum"),
         }
 
+    def set_date(self, asset_id: str, when: dt.datetime) -> None:
+        """Give the asset its true shot time (a camera whose clock was never set files under January 1)."""
+        r = self.client.put("/assets", json={"ids": [asset_id], "dateTimeOriginal": when.isoformat()})
+        if r.status_code >= 400:
+            raise ImmichError(f"Immich would not set the date: {r.status_code} {r.text[:200]}")
+
     # ------------------------------------------------------------ binary
     def thumbnail(self, asset_id: str, size: str = "preview") -> tuple[bytes, str]:
         r = self.client.get(f"/assets/{asset_id}/thumbnail", params={"size": size})

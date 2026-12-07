@@ -46,7 +46,7 @@ const PK_FILTERS = {
   picked: (it, d) => d.picked.has(it.key),
   unpicked: (it, d) => !d.picked.has(it.key),
   used: it => it.used_in.length > 0,
-  camera: it => !!it.pair || it.paired,       // a camera's own recording of takes made in the app (pairing.py)
+  camera: it => !!it.pair || it.paired.length > 0,       // a camera's own recording of takes made in the app (pairing.py), and the takes
 };
 const pkWeek = () => PK.mode === 'week';
 const pkEntry = u => PK.byU.get(u);
@@ -253,10 +253,13 @@ function pkCard(e) {
   else if (it.ai_state === 'running' || it.ai_state === 'queued') tags.push('<b class="t-ai">looking…</b>');
   if (it.device && !/^apple/i.test(it.device)) tags.push(`<b title="Camera">${esc(it.device)}</b>`);
   if (it.how === 'file') tags.push('<b class="t-warn" title="Time from the file date: may be off">time?</b>');
-  if (it.paired) tags.push('<b class="t-pair" title="This camera\'s picture stands in for a take you made in the app; the sound is still your microphone\'s">⟷ your picture</b>');
+  else if (it.how === 'clock') tags.push('<b class="t-warn" title="The camera\'s clock was not set (it says January 1). Pairing it with a take you made in the app dates it.">clock not set</b>');
+  if (it.paired.length) tags.push(it.is_take
+    ? `<b class="t-pair" title="This take's sound plays under the picture of ${esc(it.paired.join(', '))}, which recorded it too (lined up by the sync blip or the sound)">⟷ sound · picture from ${esc(it.paired.join(', '))}</b>`
+    : `<b class="t-pair" title="This camera's picture stands in for ${esc(it.paired.join(', '))}, a take you made in the app; the sound is still that take's">⟷ picture · sound from ${esc(it.paired.join(', '))}</b>`);
   else if (it.pair) tags.push(`<b class="t-pair" title="This file also recorded ${it.pair.takes === 1 ? 'a take' : it.pair.takes + ' takes'} you made in the app (${pkLong(it.pair.seconds)})${it.pair.blips ? ', found by the sync blip' : ', found by its sound'}. Enter, then “Use its picture”.">⟷ recorded ${it.pair.takes === 1 ? 'a take' : it.pair.takes + ' takes'}${it.pair.blips ? ' · blip' : ''}</b>`);
   const thumb = it.thumb_url ? `<img src="${it.thumb_url}" loading="lazy" draggable="false" alt="">` : '<div class="pk-nothumb">no preview</div>';
-  return `<div class="pk-card${it.duration < 1 ? ' tiny' : ''}" data-u="${esc(e.u)}" title="${esc(it.filename)}${it.device ? ' · ' + esc(it.device) : ''}">
+  return `<div class="pk-card${it.duration < 1 ? ' tiny' : ''}${it.paired.length ? ' paired' : ''}" data-u="${esc(e.u)}" data-mates="${esc(it.paired.join('|'))}" title="${esc(it.filename)}${it.device ? ' · ' + esc(it.device) : ''}">
     <div class="pk-media">${thumb}<i class="pk-scrub"></i></div>
     <span class="pk-tick"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
     <span class="pk-when">${pkTime(it.local)}</span><span class="pk-len">${pkDur(it.duration)}</span>
@@ -323,12 +326,18 @@ function pkCardEvents(c) {
     if (PK.filter === 'picked' || PK.filter === 'unpicked') pkRender(); else { pkPaint(); pkFoot(); }
   };
   c.ondblclick = e => { e.preventDefault(); pkToggle(u); pkToggle(u); pkLbShow(u); };   // the two clicks cancel out
-  c.onmouseenter = () => { PK.focus = u; pkPaint(); clearTimeout(PK.hoverT); PK.hoverT = setTimeout(() => pkHover(c), 90); };
+  c.onmouseenter = () => { PK.focus = u; pkPaint(); pkMates(c, true); clearTimeout(PK.hoverT); PK.hoverT = setTimeout(() => pkHover(c), 90); };
   c.onmousemove = e => pkScrub(e, c);
-  c.onmouseleave = () => { clearTimeout(PK.hoverT); if (PK.hv && PK.hv.card === c) pkUnhover(); };
+  c.onmouseleave = () => { clearTimeout(PK.hoverT); pkMates(c, false); if (PK.hv && PK.hv.card === c) pkUnhover(); };
 }
 
 // hover: the clip plays muted at 2×; moving the mouse across it scrubs (one seek at a time, the latest wins)
+// the other half of a pair (a camera's file and the take whose sound plays under its picture) lights up with it
+function pkMates(c, on) {
+  const names = (c.dataset.mates || '').split('|').filter(Boolean); if (!names.length) return;
+  $$('#pkGrid .pk-card').forEach(o => { const e = pkEntry(o.dataset.u); if (e && names.includes(e.it.filename)) o.classList.toggle('mate', on); });
+}
+
 function pkHover(card) {
   if (PK.hv && PK.hv.card === card) return;
   pkUnhover();
@@ -359,7 +368,7 @@ function pkLbShow(u) {
   if (v.dataset.k !== u) { v.dataset.k = u; v.src = it.preview_url || ''; v.playbackRate = 1; v.play().catch(() => { }); }
   $('#pkLb').classList.remove('hidden');
   const on = e.d.picked.has(it.key);
-  $('#pkLbInfo').innerHTML = `<b>${pkWeek() ? esc(pkShort(e.date)) + ' · ' : ''}${pkTime(it.local)}</b> · ${pkDur(it.duration)} · ${esc(it.filename)}${it.used_in.length ? ` · <span class="pk-minus">used ${esc(it.used_in.map(pkVlogName).join(', '))}</span>` : ''}`;
+  $('#pkLbInfo').innerHTML = `<b>${pkWeek() ? esc(pkShort(e.date)) + ' · ' : ''}${pkTime(it.local)}</b> · ${pkDur(it.duration)} · ${esc(it.filename)}${it.used_in.length ? ` · <span class="pk-minus">used ${esc(it.used_in.map(pkVlogName).join(', '))}</span>` : ''}${it.paired.length ? ` · <span class="pk-pairtxt">⟷ ${it.is_take ? 'its sound plays under the picture of' : 'its picture carries the sound of'} ${esc(it.paired.join(', '))}</span>` : ''}`;
   const b = $('#pkLbPick'); b.classList.toggle('on', on); b.innerHTML = on ? '✓ Picked <kbd>X</kbd>' : '+ Pick <kbd>X</kbd>';
   const pb = $('#pkLbPair'); pb.classList.toggle('hidden', !it.pair);
   if (it.pair) pb.textContent = `⟷ Use its picture for ${it.pair.takes === 1 ? 'the take' : it.pair.takes + ' takes'} it recorded`;

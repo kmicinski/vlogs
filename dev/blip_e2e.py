@@ -76,6 +76,12 @@ try:
     cam_item = [it for it in day["items"] if it.get("rel") == P["pairs"][0]["src"]]
     print("picker item:", [(it["filename"], it["pair"], it["paired"]) for it in cam_item])
     assert cam_item and cam_item[0]["pair"] == {"takes": 1, "blips": 1, "seconds": 12.0} and not cam_item[0]["paired"], cam_item
+    # the camera's file (its mtime was its only date) is now dated from the take: the take's start minus the lead
+    take_item = [it for it in day["items"] if it.get("rel") == seg["clip"]][0]
+    import datetime as dt
+    iso = lambda s: dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    print("dated:", cam_item[0]["how"], cam_item[0]["shot"], "take", take_item["shot"])
+    assert cam_item[0]["how"] == "paired" and abs((iso(take_item["shot"]) - iso(cam_item[0]["shot"])).total_seconds() - LEAD) < 0.05, (cam_item[0], take_item)
     before = [s for s in P["timeline"] if s["id"] == fin["id"]][0]
     P2 = api("POST", f"/api/projects/{NAME}/pair", {"src": P["pairs"][0]["src"]})
     after = [s for s in P2["timeline"] if s["id"] == fin["id"]][0]
@@ -85,7 +91,9 @@ try:
     assert any(v.get("kind") == "clip" for v in P2["voiceovers"]), "the take's own sound should be on A2"
     day = api("GET", f"/api/projects/{NAME}/day?date={time.strftime('%Y-%m-%d')}")
     cam_item = [it for it in day["items"] if it.get("rel") == P["pairs"][0]["src"]]
-    assert cam_item and cam_item[0]["paired"] and not cam_item[0]["pair"], cam_item
+    assert cam_item and cam_item[0]["paired"] == [pathlib.Path(seg["clip"]).name] and not cam_item[0]["pair"], cam_item
+    take_item = [it for it in day["items"] if it.get("rel") == seg["clip"]][0]
+    assert take_item["paired"] == ["CAM_0007.mp4"] and take_item["is_take"], take_item
 finally:
     srv.terminate(); srv.wait(timeout=10)
 main(["blip", str(M / "CAM_0007.mp4"), str(M / "take.mp4")])

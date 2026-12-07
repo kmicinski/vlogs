@@ -199,15 +199,21 @@ def day_candidates(p: Project, day: dt.date) -> dict:
                           "preview_url": proxy_url(p, f.name) if st["proxy"] else media_url(p, rel),
                           "used_in": sorted({n for k in chrono.clip_keys(f.name, f.stat().st_size, known.get("immich")) for n in used.get(k, [])})})
     found, live_takes = pairs_read(p), set(pairing.takes(p, ""))
-    stood_in = {s.src for s in p.timeline if s.kind == "clip" and s.src and s.src not in pip_only
-                and any(v.kind == "clip" and v.from_seg == s.id for v in p.voiceovers)}      # a camera's picture over a take's own sound
+    mates: dict[str, set[str]] = {}            # a camera's picture over a take's own sound: each side names the other
+    for s in p.timeline:
+        if s.kind == "clip" and s.src and s.src not in pip_only:
+            for v in p.voiceovers:
+                if v.kind == "clip" and v.from_seg == s.id and v.file != s.src:
+                    mates.setdefault(s.src, set()).add(v.file)
+                    mates.setdefault(v.file, set()).add(s.src)
     for it in items:
         it["on_timeline"] = bool(it["rel"] and it["rel"] in on_tl)
         it["downloaded"] = bool(it["rel"])
         ms = [m for m in (found.get(it["rel"]) or []) if m.get("ref") in live_takes] if it["rel"] else []
         it["pair"] = {"takes": len(ms), "blips": sum(1 for m in ms if m.get("how") == "blip"),
                       "seconds": round(sum(m.get("common") or 0 for m in ms), 1)} if ms else None
-        it["paired"] = bool(it["rel"] and it["rel"] in stood_in)
+        it["paired"] = sorted(Path(r).name for r in mates.get(it["rel"] or "", ()))
+        it["is_take"] = bool(it["filename"] and it["filename"].startswith("REC_"))
         t = chrono.utc_dt(it["shot"]) if it.get("shot") else None
         it["local"] = t.astimezone(zone).isoformat(timespec="seconds")[:19] if t else None
         a = ai.load(p.cache_dir, p.resolve(it["rel"])) if it["rel"] else None
@@ -263,7 +269,7 @@ def fetch_picked(p: Project, items: list[dict], job: Job, lo: float = 0.0, hi: f
         info.update(done=i + 1, bytes=got)
         job.progress = lo + (hi - lo) * got / total
         it["rel"] = f"clips/{path.name}"
-        chrono.note_source(p.folder, it["rel"], immich=it["id"], shot=it["shot"], device=it["device"],
+        chrono.note_source(p.folder, it["rel"], immich=it["id"], shot=it["shot"], how="immich", device=it["device"],
                            size=path.stat().st_size)
         if thumbs:
             try:
@@ -546,7 +552,7 @@ def import_immich(name: str, body: dict):
             path = im.download(a["id"], p.clips_dir, a.get("filename"))
             rel = f"clips/{path.name}"
             job.added.append(rel)
-            chrono.note_source(p.folder, rel, immich=a["id"], shot=a.get("created_utc"), device=a.get("device"),
+            chrono.note_source(p.folder, rel, immich=a["id"], shot=a.get("created_utc"), how="immich", device=a.get("device"),
                                size=path.stat().st_size)
             try:
                 media.make_thumbnail(p, rel)       # one frame: the library card and the trimmer's queue

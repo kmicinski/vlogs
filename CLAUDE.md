@@ -215,8 +215,15 @@ the blip rate is used when the take is too short to measure drift from its sound
 fallback (`how: "sound"`). `pairs_json` carries `blips`, the bar says "by their sync blip"; `vlog blip FILE…` lists what a
 file heard; `vlog pair` prints "its sync blip". The picker (`day_candidates`) marks each file: `pair` = {takes, blips, seconds}
 when `cache/pairs.json` says it recorded takes still in use (card tag "⟷ recorded a take · blip", the *Camera takes* filter,
-the lightbox button "Use its picture…" → `pkPairLb` → `POST /pair`, then the day is read again), `paired` = its picture
-already stands in for a take (a timeline clip of it whose sound is a kind-clip layer `from_seg` it: tag "⟷ your picture").
+the lightbox button "Use its picture…" → `pkPairLb` → `POST /pair`, then the day is read again), `paired` = the file
+names of the other half once applied (a timeline clip of the camera's file whose sound is a kind-clip layer `from_seg` it:
+both cards get a blue tag, "⟷ picture · sound from REC_…" / "⟷ sound · picture from C0105.MP4", a blue inner ring, and
+hovering one lights the other (`pkMates`); `is_take` = a REC_ file). A paired camera file is dated from its take
+(`record.date_from_take`, run by `pair_check`: the take's REC_ time minus `lag/rate`, when the file's own time is the file
+date, a never-set clock (`chrono._clock_unset`: Jan 1 before 06:00 or before 2015 → `how: clock`, picker tag "clock not
+set") or > `CLOCK_SLACK` 120 s off; `note_source(shot, how="paired", paired_from)`, `shot_at` keeps a recorded `how`; a clip
+that came from Immich also gets the date in Immich via `Immich.set_date` so the picker files it under the right day — Kris's
+Sony said 2026-01-01 00:02 after a battery change on 2026-12-07 and the file was hand-dated the same way that day).
 Reading was fixed the same day against the Sony's file (a room's hum on 600 Hz made the first marker look long: the symbol
 clock is the change to the second marker; the silence gate is 2 % of the file's median level, not 4×; a symbol is judged
 among the symbol tones only). Not done: the voice recorder's takes (narrate.js) play no blip. Tests:

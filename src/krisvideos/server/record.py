@@ -12,11 +12,11 @@ import yaml
 from fastapi import File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 
-from .. import blip, edits, media, pairing, render
+from .. import blip, chrono, edits, media, pairing, render
 from ..probe import probe
 from ..project import CHANNELS, Pip, Project, Segment, box4, polish_value
 from ..timeutil import parse_time
-from .core import app, cfg, commit, file_duration, load, measure_voice_async, pairs_read, pairs_write, peek, project_json
+from .core import app, cfg, commit, file_duration, immich, load, measure_voice_async, pairs_read, pairs_write, peek, project_json
 
 
 TAIL_MIN = 0.3      # seconds a narration take must run past the end of the vlog to make the vlog longer
@@ -589,10 +589,46 @@ def pair_check(folder: Path, rel: str) -> None:
             if ms or cam in found:
                 found[cam] = ms
                 changed = True
+            if ms:
+                date_from_take(p, cam, ms)
         if changed:
             pairs_write(p, {k: v for k, v in found.items() if v})
     except Exception as e:      # never in the way of an import
         print(f"[pairing] {rel}: {e}")
+
+
+SURE_SCORE, SURE_COMMON = 0.8, 10.0     # a sound match this good over this long also dates the camera's file
+CLOCK_SLACK = 120.0                     # seconds a camera's own clock may differ from the take's before it is overruled
+
+
+def date_from_take(p: Project, cam: str, ms: list[dict]) -> None:
+    """The camera's file is dated from the take it recorded: the take's start (its REC_ name is the app's clock) minus
+    the lag the pairing found. Done when the file's own time is not to be trusted (no time, the file's date, a clock
+    that was never set: Kris's Sony came back from a battery change saying January 1) or is minutes off the take;
+    kept in sources.json (`how: paired`) and, for a clip that came from Immich, written back to Immich so the picker
+    files it under the right day."""
+    sure = [m for m in ms if m.get("how") == "blip" or ((m.get("score") or 0) >= SURE_SCORE and (m.get("common") or 0) >= SURE_COMMON)]
+    if not sure:
+        return
+    m = sure[0]
+    take = chrono.clip_shot(p.folder, m["ref"], cfg)
+    if not take or not take.get("utc"):
+        return
+    when = chrono.utc_dt(take["utc"]) - dt.timedelta(seconds=float(m["lag"]) / (float(m.get("rate") or 1.0) or 1.0))
+    own = chrono.clip_shot(p.folder, cam, cfg) or {}
+    off = abs((chrono.utc_dt(own["utc"]) - when).total_seconds()) if own.get("utc") else None
+    if own.get("how") == "paired" and off is not None and off < 0.5:
+        return
+    if own.get("how") not in (None, "file", "clock", "paired") and off is not None and off < CLOCK_SLACK:
+        return
+    known = chrono.read_sources(p.folder).get(cam) or {}
+    chrono.note_source(p.folder, cam, shot=chrono._utc(when), how="paired", paired_from=m["ref"])
+    print(f"[pairing] {cam}: dated {chrono._utc(when)} from {m['ref']} (its own time said {own.get('utc')}, {own.get('how')})")
+    if known.get("immich") and cfg.immich_url and cfg.immich_api_key:
+        try:
+            immich().set_date(known["immich"], when)
+        except Exception as e:
+            print(f"[pairing] {cam}: Immich kept its date: {e}")
 
 
 @app.get("/api/projects/{name}/pair")
