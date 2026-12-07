@@ -155,11 +155,105 @@ def follow_content(before: Project, p: Project) -> None:
     where = time_map(old, new)
     before_at = ({("i", m.id): m.at for m in before.images} | {("v", v.id): v.at for v in before.voiceovers}
                  | {("b", b.id): b.at for b in before.videos})
+    extra, drop = [], []
     for kind, items in (("i", p.images), ("v", p.voiceovers), ("b", p.videos)):
         for m in items:
             t0 = before_at.get((kind, m.id))
-            if t0 is not None and abs(t0 - m.at) < 1e-6:
-                m.at = round(max(0.0, where(m.at)), 3)
+            if t0 is None or abs(t0 - m.at) >= 1e-6:
+                continue
+            if kind == "v" and m.kind == "clip":
+                # a clip's sound unlinked from its picture (a camera take's sound under the camera's picture, after
+                # pairing) follows every stretch of picture it was under, piece by piece: see _sound_pieces
+                pieces = _sound_pieces(p, old, new, m, t0)
+                if pieces is not None:
+                    if not pieces:
+                        drop.append(m)
+                        continue
+                    at, a, b, sp = pieces[0]
+                    m.at, m.src_in, m.src_out, m.speed = round(at, 3), round(a, 3), round(b, 3), round(sp, 4)
+                    for at, a, b, sp in pieces[1:]:
+                        extra.append(Voiceover(file=m.file, at=round(at, 3), volume=m.volume, duck_clips=m.duck_clips, polish=m.polish,
+                                               kind="clip", src_in=round(a, 3), src_out=round(b, 3), speed=round(sp, 4), channel=m.channel,
+                                               mic=m.mic, from_seg=m.from_seg, id=_fresh_vo_id(p, extra), note=m.note))
+                    continue
+            m.at = round(max(0.0, where(m.at)), 3)
+    if drop or extra:
+        p.voiceovers = [v for v in p.voiceovers if v not in drop] + extra
+        p.voiceovers.sort(key=lambda x: x.at)
+
+
+def _fresh_vo_id(p: Project, more=()) -> str:
+    ids = {x.id for x in p.voiceovers} | {x.id for x in more}
+    n = len(p.voiceovers) + len(more) + 1
+    while f"v{n}" in ids:
+        n += 1
+    return f"v{n}"
+
+
+def _sound_pieces(p: Project, old: "render.Layout", new: "render.Layout", v: Voiceover, t0: float):
+    """Where the pieces of a clip's unlinked sound `v` (at `t0` on the old timeline) belong on the new one:
+    [(at, src_in, src_out, speed)], one per stretch of picture it was under that is still there, in timeline
+    order, adjoining pieces merged. The sound stays with its pictures through anything done to them: a clip
+    under it split, trimmed, moved, slowed, sped up or deleted (that stretch of sound goes with it), a card put
+    in between. Kris's camera take (2026-12-07): a frame piece in the middle of the clip was slowed to 0.5×
+    and the one long sound layer, anchored at its start only, ran 2.9 s ahead of the picture for the rest of
+    the vlog. None: the layer lay past the pictures, or its file cannot be read — the caller keeps the old
+    behaviour (its start follows the frame it was on)."""
+    speed = v.speed or 1.0
+    end = v.src_out
+    if end is None:
+        try:
+            from .probe import probe
+            end = probe(p.resolve(v.file), p.cache_dir).duration
+        except Exception:
+            return None
+    length = (end - v.src_in) / speed
+    if length <= 0.01:
+        return None
+    t1 = t0 + length
+    old_ids = {pl.seg.id for pl in old.placed}
+    new_by_id = {pl.seg.id: pl for pl in new.placed}
+    fresh = [q for q in new.placed if q.seg.kind == "clip" and q.seg.id not in old_ids]     # pieces split off / re-made
+    pieces: list[tuple[float, float, float, float]] = []
+    covered = False
+    for pl in old.placed:
+        x, y = max(t0, pl.start), min(t1, pl.end)
+        if y - x <= 1e-3:
+            continue
+        covered = True
+        ls0 = v.src_in + (x - t0) * speed                 # the layer's own time where this stretch of picture began
+        if pl.seg.kind == "clip":
+            osp = pl.seg.speed or 1.0
+            U0, U1 = pl.src_in + (x - pl.start) * osp, pl.src_in + (y - pl.start) * osp      # the clip's source range under it
+            same = [new_by_id[pl.seg.id]] if pl.seg.id in new_by_id else []
+            for q in same + fresh:
+                if q.seg.kind != "clip" or q.seg.src != pl.seg.src or q.src_in >= U1 - 1e-3 or q.src_out <= U0 + 1e-3:
+                    continue
+                nsp = q.seg.speed or 1.0
+                u0, u1 = max(U0, q.src_in), min(U1, q.src_out)
+                if u1 - u0 <= 1e-3:
+                    continue
+                pieces.append((q.start + (u0 - q.src_in) / nsp, ls0 + (u0 - U0) / osp * speed, ls0 + (u1 - U0) / osp * speed,
+                               speed * nsp / osp))
+        else:
+            q = new_by_id.get(pl.seg.id)                  # a card: the sound under it stays under it
+            if q is not None:
+                off0 = x - pl.start
+                d = min(y - x, max(0.0, q.duration - off0))
+                if d > 1e-3:
+                    pieces.append((q.start + off0, ls0, ls0 + d * speed, speed))
+    if not covered:
+        return None
+    pieces.sort()
+    merged: list[tuple[float, float, float, float]] = []
+    for at, a, b, sp in pieces:
+        if merged:
+            pat, pa, pb, psp = merged[-1]
+            if abs(sp - psp) < 1e-6 and abs(at - (pat + (pb - pa) / psp)) < 2e-3 and abs(a - pb) < 2e-3:
+                merged[-1] = (pat, pa, b, psp)             # the same sound carries straight on: one piece
+                continue
+        merged.append((at, a, b, sp))
+    return merged
 
 
 def swap_pip(seg: Segment) -> None:

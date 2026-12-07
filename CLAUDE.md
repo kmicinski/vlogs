@@ -272,6 +272,14 @@ looked for the item in + Add and asked for it back (2026-12-02), so the toolbar 
 **Do not add a second entry point for something that has one, and do not add a button for something a key or an
 existing menu does**; a new feature gets one place.
 
+A clip's unlinked sound follows its pictures piece by piece (2026-12-07; Kris slowed a frame piece in the middle of the
+paired camera clip to 0.5× and the take's one long sound layer, anchored at its start only, ran 2.9 s ahead for the rest of
+the vlog — "unusably broken"): `follow_content` sends every kind-clip layer whose `at` the edit did not touch through
+`edits._sound_pieces(p, old, new, v, t0)`: for each old placed stretch under the layer it finds the new pieces showing that
+clip's source range (same id, or a piece split off it) and emits (at, src_in, src_out, speed·new/old speed) per piece — split,
+trimmed, moved, slowed, deleted (that sound goes), a card between — adjoining pieces merged; the first piece updates the
+layer, the others are new layers (`_fresh_vo_id`), none left = the layer is removed; None (no picture under it / unreadable
+file) = the old start-only behaviour. Narration still only follows its start frame. Test `dev/sound_follow_check.py`.
 Timeline edits in output time live in `edits.py` (`split_segment`, `insert_index_at`, `title_at`,
 `cut_range`, `keep_range`, `set_in`): they keep overlays on their frames and move voiceovers with
 their pictures. Since 2026-11-20 a cut takes the sound with it: `_cut_voiceovers(p, a, b)` (called by `cut_range`
