@@ -9,12 +9,14 @@ const AUD = (() => {
   // being torn down and made again — each remake restarted the browser's fetch of every layer's file, and an unlinked
   // camera take's sound is the take itself (hundreds of MB), so every move of a block hit the disk and the network again.
   function projectChanged() {
+    // several layers can play the same file (a take's sound in pieces under the camera's picture): one element each
     const pool = new Map();
-    if (music) pool.set(music.dataset.url, music);
-    for (const x of vos) pool.set(x.el.dataset.url, x.el);
-    for (const x of stings) pool.set(x.el.dataset.url, x.el);
+    const give = el => { const l = pool.get(el.dataset.url); if (l) l.push(el); else pool.set(el.dataset.url, [el]); };
+    if (music) give(music);
+    for (const x of vos) give(x.el);
+    for (const x of stings) give(x.el);
     const take = (url, loop) => {
-      let el = pool.get(url); pool.delete(url);
+      const l = pool.get(url); let el = l && l.length ? l.shift() : null;
       if (!el) { el = document.createElement('audio'); el.dataset.url = url; el.src = url; el.preload = 'auto'; document.body.appendChild(el); }
       else el.pause();
       el.loop = !!loop; return el;
@@ -23,7 +25,7 @@ const AUD = (() => {
     if (P.music && P.music.file) music = take(`/api/projects/${P.name}/music`, true);
     for (const v of P.voiceovers || []) { if (!v.url) continue; vos.push({ v, el: take(v.url, false) }); }
     for (const m of P.stings || []) { if (!m.url || m.at == null) continue; stings.push({ m, el: take(m.url, m.loop) }); }
-    for (const el of pool.values()) { el.pause(); el.remove(); }     // files no longer in the vlog
+    for (const l of pool.values()) for (const el of l) { el.pause(); el.remove(); }     // elements no layer uses any more
   }
   // fade envelope of a sting at timeline time t (0..1)
   function stingEnv(m, t) {
@@ -44,7 +46,11 @@ const AUD = (() => {
         el.volume = clamp(v.volume * gainFactor(v), 0, 1);
         if (el.paused || Math.abs(el.currentTime - want) > 0.35 * Math.max(1, spd)) { try { el.currentTime = Math.max(0, want); } catch { } el.play().catch(() => { }); }
       }
-      else if (!el.paused) el.pause();
+      else {
+        if (!el.paused) el.pause();
+        // the next piece of sound is cued to its first moment ahead of time, so one piece hands over to the next without a gap
+        if (play && v.at > t && v.at - t < 3 && Math.abs(el.currentTime - (v.in || 0)) > 0.05) { try { el.currentTime = v.in || 0; } catch { } }
+      }
     }
     const L = locate(t); const speech = L && L.seg.kind === 'clip' && !L.seg.mute && L.seg.media && L.seg.media.has_audio;
     let stingActive = false;
