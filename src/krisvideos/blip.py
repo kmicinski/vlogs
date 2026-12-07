@@ -105,7 +105,7 @@ def decode_samples(x, offset: float = 0.0) -> list[dict]:
     per = int(round(SYM * SR / HOP))                                              # frames per tone (8)
     i, n = 0, len(dom)
     while i < n:
-        if dom[i] not in (0, 1) or tot[i] < 4 * noise:
+        if dom[i] not in (0, 1) or tot[i] < 0.02 * noise:          # (not digital silence; the room's hum sits on 600 Hz when nothing else is heard)
             i += 1
             continue
         m1 = int(dom[i])                                                          # the first marker: PRE = a start, PRE2 = an end
@@ -125,26 +125,30 @@ def decode_samples(x, offset: float = 0.0) -> list[dict]:
         if k2 - k < MIN_HOLD:
             i = j
             continue
-        start = i                                                                 # first frame of PRE
+        # the clock of the reading is the change from the first marker to the second (k): a quiet room's hum
+        # also sits on 600 Hz and would make the first marker look longer than it is
+        start = k - per                                                           # the first marker's nominal first frame
         # the tone of each symbol slot: the bins' energy summed over the middle of the slot
         syms = []
         for s in range(5):
-            c = start + int(round((2 + s + 0.5) * per))
+            c = k + int(round((1 + s + 0.5) * per))
             a, b = max(0, c - 2), min(n, c + 3)
             if b <= a:
                 break
             e = P[a:b, 2:].sum(axis=0)
-            if e.max() < 0.5 * P[a:b].sum(axis=0).max():
+            if e.max() < 0.5 * e.sum():                   # one symbol tone must carry half the symbol bins' energy (a marker's room tail may still ring)
                 break
             syms.append(int(e.argmax()))
         if len(syms) == 5:
             nib = syms[:4]
             if ((nib[0] ^ nib[1] ^ nib[2] ^ nib[3]) ^ CHECK_FLIP) == syms[4]:
                 code = (nib[0] << 12) | (nib[1] << 8) | (nib[2] << 4) | nib[3]
-                at = start * HOP / SR
-                # the onset to a millisecond: where the first marker's energy first reaches half of its level over the slot
-                seg = x[max(0, start * HOP - HOP): start * HOP + int(SYM * SR)]
-                at = _onset(seg, max(0.0, (start * HOP - HOP) / SR), TONES[m1]) if len(seg) > 200 else at
+                at = max(0.0, start * HOP / SR)
+                # the onset to a millisecond: where the first marker's energy first reaches half of its level over
+                # its slot (looked for from a frame before its nominal start up to the second marker)
+                lo = max(0, (start - 1) * HOP)
+                seg = x[lo: k * HOP]
+                at = _onset(seg, lo / SR, TONES[m1]) if len(seg) > 200 else at
                 kind = "start" if m1 == 0 else "end"
                 if not out or at - out[-1]["at"] > GAP or out[-1]["code"] != code or out[-1]["kind"] != kind:
                     out.append({"code": code, "at": round(at + offset, 4), "kind": kind})
