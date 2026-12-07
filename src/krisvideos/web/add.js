@@ -44,7 +44,6 @@ async function addMusic(file, cont = false, extra = {}) {
   const tgt = musicTarget(); if (!tgt && !extra.whole) return toast('Select a clip or mark a range first');
   await guard(async () => {
     const body = { file, continue: !!cont, ...(extra.whole ? { whole: true } : tgt.body), ...extra };
-    if (cont) { body.fade_in = body.fade_in ?? 1.5; body.fade_out = body.fade_out ?? 2; }
     const p = await api('POST', `/api/projects/${P.name}/stings`, body);
     setProject(p); selSting = p.new_id; sel = null; SELS.clear(); clearMarks(); renderTimeline(); renderInspector();
     const m = (p.stings || []).find(x => x.id === p.new_id); if (m && m.at != null) seek(m.at, true);
@@ -72,7 +71,7 @@ async function musicSheet() {
       <div class="check" id="ms_contRow" style="margin-top:8px"><input type="checkbox" id="ms_cont"><label for="ms_cont">Pick up where this song last stopped</label></div>
     </div>
     ${field('Over', `<select id="ms_where">${wheres.map(([v, l], i) => `<option value="${v}" ${i === 0 ? 'selected' : ''}>${l}</option>`).join('')}</select>`)}
-    <div class="inline">${field('Fade in (s)', '<input type="number" id="ms_fi" step="0.1" min="0" value="1">')}${field('Fade out (s)', '<input type="number" id="ms_fo" step="0.1" min="0" value="2">')}${field('Volume', '<input type="number" id="ms_vol" step="0.05" min="0" max="1.5" value="0.7">')}</div>
+    <div class="inline">${field('Fade in (s)', '<input type="number" id="ms_fi" step="0.1" min="0" value="" placeholder="auto" title="Empty = automatic (none where it meets another cue)">')}${field('Fade out (s)', '<input type="number" id="ms_fo" step="0.1" min="0" value="" placeholder="auto" title="Empty = automatic (none where it meets another cue)">')}${field('Volume', '<input type="number" id="ms_vol" step="0.05" min="0" max="1.5" value="0.7">')}</div>
     <div class="check"><input type="checkbox" id="ms_loop"><label for="ms_loop">Repeat the song if the clips run longer than it</label></div>
     ${field('Credit shown in a corner when it starts (license / attribution, optional)', '<textarea id="ms_credit" rows="2" placeholder="Music: Song by Artist&#10;CC BY 3.0 — link"></textarea>')}
     <div class="foot"><button class="pill" data-close>Cancel</button><button class="pill primary" id="s_ok">Add music</button></div>`);
@@ -124,7 +123,8 @@ async function musicSheet() {
   };
   $('#s_ok').onclick = async () => {
     if (!MS.song) return toast('Pick a song first', true);
-    const where = $('#ms_where').value, body = { fade_in: +$('#ms_fi').value, fade_out: +$('#ms_fo').value, volume: +$('#ms_vol').value, loop: $('#ms_loop').checked, credit: $('#ms_credit').value };
+    const where = $('#ms_where').value, body = { volume: +$('#ms_vol').value, loop: $('#ms_loop').checked, credit: $('#ms_credit').value };
+    if ($('#ms_fi').value !== '') body.fade_in = +$('#ms_fi').value; if ($('#ms_fo').value !== '') body.fade_out = +$('#ms_fo').value;
     if (!$('#ms_cont').checked) body.start = MS.start;
     const cont = $('#ms_cont').checked, file = MS.song.file;
     stopAudio(); closeSheet();

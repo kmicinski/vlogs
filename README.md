@@ -83,7 +83,13 @@ between masthead and date card (`intro_black_hold`), title-card colors for new v
    stay on the frames they were placed over when you trim, move or delete clips.
 4. **Render preview** (⌘⏎) for the exact ffmpeg output; the player switches to it
    automatically while it's up to date.
-5. **Export ▾** → pick a preset (Share 1080p, Small 720p, HEVC, 4K) → *Show in Finder*.
+5. **Export ▾** → pick a preset (Share 1080p, Small 720p, HEVC, **HDR**, 4K) → *Show in Finder*.
+   iPhone clips are HDR (HLG): the SDR presets tone-map them the way Apple does for an SDR screen,
+   which looks flat next to the original on an iPhone or a Mac's XDR display. The **HDR** presets
+   export HLG 10-bit HEVC instead: the iPhone footage keeps its highlights and colours (YouTube,
+   Photos and QuickTime show it as HDR), while webcam and screen takes, title cards, captions and
+   pictures are placed at normal SDR brightness inside it. `output: {hdr: true}` in the YAML,
+   `vlog render PROJ --hdr`, or `vlog set PROJ output hdr=true`.
 
 A new vlog can pull that day's clips from Immich automatically (checkbox in *New vlog*),
 in the order they were shot.
@@ -195,14 +201,17 @@ the pattern).
 last one you clicked, ⌘-click adds one or takes it out again (⌘A selects all). The inspector then
 acts on all of them: mute, speed, voice, transition, move, delete. ⌘G **groups** the selection so
 those clips select, drag and delete together from then on (a coloured bar marks them; ⇧⌘G
-ungroups). ⌘L **unlinks** a clip's sound from its picture: the clip goes quiet and its sound
+ungroups). ⌘J **merges** the selected pieces back into one seamless clip when they are next to
+each other and continue each other in the file (the pieces of a split, or takes cut from one
+recording); captions, overlays and markers stay on their frames and music or unlinked sound hung
+on a dropped piece follows the merged clip. ⌘L **unlinks** a clip's sound from its picture: the clip goes quiet and its sound
 becomes a block on the **A2** track that you can drag in time, trim, speed up or delete on its own
 (⌘L on that block, or *Link back* in its inspector, puts it back on the clip). Overlapping sounds
 stack in rows.
 
 Keyboard: `space` play · `I`/`O` mark in/out · `X` mark clip · `⌫` cut out marked part ·
 `K` keep only marked part · `M` marker · `,`/`.` previous/next marker · `Q`/`W` trim start/end to playhead · `T` title here · `S` split ·
-`R` record · `⌫` delete · `↑↓` select (⇧ extends) · ⇧/⌘-click select a range / toggle · `⌘A` all · `⌘G`/`⇧⌘G` group/ungroup ·
+`R` record · `⌫` delete · `↑↓` select (⇧ extends) · ⇧/⌘-click select a range / toggle · `⌘A` all · `⌘G`/`⇧⌘G` group/ungroup · `⌘J` merge ·
 `⌘L` unlink/link a clip's sound · `[` `]` reorder · `←→` frame step · `⌘Z` undo ·
 `⌘+/−/0` zoom · `F` fullscreen · `?` help · `⌘⏎` render preview · `⇧⌘⏎` export.
 
@@ -260,10 +269,10 @@ images:                                 # pictures over the video; box = centre 
 - {image: assets/dog.jpg, at: 0:20, for: 3}                              # full screen
 - {image: assets/map.png, at: 0:31, for: 4, box: {x: 0.78, y: 0.24, w: 0.32}}   # small, top right
 stings:                                 # music, anchored to segments (splits with them; follows them when the edit changes)
-- {file: audio/sting.mp3, from: s1, to: s3, start: 0:06.5, volume: 0.7, fade_in: 0.6, fade_out: 1.0}
-- {file: audio/city-lights.mp3, from: s5, to: s9, start: 0:12, loop: true, fade_out: 0,
+- {file: audio/sting.mp3, from: s1, to: s3, start: 0:06.5, volume: 0.7}      # fades are automatic unless given
+- {file: audio/city-lights.mp3, from: s5, to: s9, start: 0:12, loop: true,
    credit: "Music: city lights by Snoozy Beats\nCC BY 3.0", credit_pos: tr, credit_for: 6}
-- {file: audio/city-lights.mp3, from: s10, to: s12, start: 1:02, fade_in: 0}   # …continued after a split
+- {file: audio/city-lights.mp3, from: s10, to: s12, start: 1:02, fade_out: 2.5}   # …continued right after: no fade at the join, a long one at the end
 ```
 
 ## CLI
@@ -277,7 +286,7 @@ vlog title PROJ "Lunch" [--sub ..] [--kicker ..] [--image f.png] [--dur 2] [--at
 vlog masthead PROJ [--at INDEX]            insert the configured masthead image card
 vlog title-at PROJ 0:32 "Lunch"            split at 0:32 on the output timeline, insert card
 vlog image PROJ pic.jpg --at 0:20 [--for 3] [--size full|large|half|small] [--pos tl|t|tr|l|c|r|bl|b|br]
-vlog cut PROJ 0:12 0:15                    cut out that stretch of the output timeline (closes the gap)
+vlog cut PROJ 0:12 0:15                    cut out that stretch of the output timeline (closes the gap)   # the narration / unlinked sound under the range is cut with it
 vlog keep PROJ 0:12 0:15                   trim the clip(s) there so only that stretch remains
 vlog caption PROJ s3 "coffee first" [--at 2 --dur 3]
 vlog trim PROJ s3 --in 0:03 --out 0:14     vlog set PROJ s3 speed=1.5 mute=true transition=fade   (speed: any number, e.g. 60)
@@ -286,6 +295,7 @@ vlog set PROJ s3 lens=-0.12,0.02           # straighten a wide-angle webcam (or 
 vlog config lenses='[{match: Anker, k1: -0.12, k2: 0.02}]'   # the per-camera table (match = substring/regex of the camera name)
 vlog calibrate "Anker PowerConf" board1.jpg board2.jpg ...   # measure k1/k2 from photos of the checkerboard and save them for that camera
 vlog group PROJ s3 s4 s5 · vlog ungroup PROJ s3   # clips that select, move and delete together in the GUI
+vlog merge PROJ s3 s4                          # adjacent pieces of one clip become one seamless clip again
 vlog unlink PROJ s3 · vlog link PROJ v2       # a clip's sound as its own A2 block (and back)
 vlog rm PROJ s3 · vlog move PROJ s3 0 · vlog music PROJ file.mp3 [--volume 0.2]
 vlog pip PROJ s3 [cam.mp4] [--layout corner|corner-large|stacked|hidden] [--pos br] [--shape round|rect|circle] [--speed 4] [--in 0:05] [--swap] [--rm]

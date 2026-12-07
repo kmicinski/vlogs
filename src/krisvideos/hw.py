@@ -65,15 +65,18 @@ def h264(bitrate: int | str, profile: str = "high", realtime: bool = False, gop:
             "-maxrate", _scale(br, 1.5), "-bufsize", _scale(br, 2), "-profile:v", profile] + g
 
 
-def hevc(bitrate: int | str) -> list[str]:
+def hevc(bitrate: int | str, ten_bit: bool = False) -> list[str]:
+    """Arguments for an HEVC stream; `ten_bit` is the Main 10 profile the HDR (HLG) export needs (render passes
+    `-pix_fmt p010le` with it): VideoToolbox and NVENC both encode it on the hardware, libx265 in software."""
     br = str(bitrate)
     enc = encoder()
+    prof = "main10" if ten_bit else "main"
     if enc == "videotoolbox":
-        return ["-c:v", "hevc_videotoolbox", "-b:v", br, "-tag:v", "hvc1", "-profile:v", "main"]
+        return ["-c:v", "hevc_videotoolbox", "-b:v", br, "-tag:v", "hvc1", "-profile:v", prof]
     if enc == "nvenc":
         return ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-b:v", br, "-maxrate", _scale(br, 1.5),
-                "-bufsize", _scale(br, 2), "-tag:v", "hvc1", "-profile:v", "main"]
-    return ["-c:v", "libx265", "-preset", "medium", "-b:v", br, "-tag:v", "hvc1"]
+                "-bufsize", _scale(br, 2), "-tag:v", "hvc1", "-profile:v", prof]
+    return ["-c:v", "libx265", "-preset", "medium", "-b:v", br, "-tag:v", "hvc1"] + (["-profile:v", "main10"] if ten_bit else [])
 
 
 def max_workers(n: int) -> int:

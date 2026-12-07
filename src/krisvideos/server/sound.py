@@ -182,9 +182,11 @@ def patch_sting(name: str, mid: str, body: dict):
         m.to_id = str(body["to"] or m.from_id)
     if "start" in body:
         m.start = max(0.0, parse_time(body["start"]))
-    for k in ("volume", "fade_in", "fade_out"):
+    if "volume" in body:
+        m.volume = max(0.0, float(body["volume"]))
+    for k in ("fade_in", "fade_out"):        # a number forces the fade; null / "" / "auto" hands it back to the automatic rule
         if k in body:
-            setattr(m, k, max(0.0, float(body[k])))
+            setattr(m, k, None if body[k] in (None, "", "auto") else max(0.0, float(body[k])))
     if "duck" in body:
         m.duck = bool(body["duck"])
     if "loop" in body:

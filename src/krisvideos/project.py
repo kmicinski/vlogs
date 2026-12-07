@@ -339,6 +339,9 @@ class VideoLayer:
 CREDIT_POSITIONS = ("tl", "tr", "bl", "br")
 
 
+STING_FADE_IN, STING_FADE_OUT = 0.6, 1.0      # a cue's fades when nothing is set (none where two cues meet)
+
+
 @dataclass
 class Sting:
     """A music cue laid over a run of segments: the intro song over the masthead + date card, or a
@@ -351,8 +354,8 @@ class Sting:
     to_id: str = ""                 # last segment (default: same as from_id)
     start: float = 0.0              # offset into the music file
     volume: float = 0.7
-    fade_in: float = 0.6
-    fade_out: float = 1.0           # fades out as the next segment cuts in
+    fade_in: float | None = None    # seconds; None = automatic: STING_FADE_IN, or none when another cue ends right there
+    fade_out: float | None = None   # None = automatic: STING_FADE_OUT as the next segment cuts in, or none into an abutting cue
     duck: bool = True               # lower it while clips have speech (like the background music)
     loop: bool = False              # repeat the song if the segments run longer than it
     credit: str = ""                # attribution text (multi-line ok) shown when the cue starts
@@ -366,7 +369,8 @@ class Sting:
         cf = d.get("credit_for")
         return cls(file=str(d["file"]), from_id=str(d.get("from") or ""), to_id=str(d.get("to") or d.get("from") or ""),
                    start=parse_time(d.get("start", 0)), volume=float(d.get("volume", 0.7)),
-                   fade_in=float(d.get("fade_in", 0.6)), fade_out=float(d.get("fade_out", 1.0)),
+                   fade_in=None if d.get("fade_in") in (None, "", "auto") else float(d["fade_in"]),
+                   fade_out=None if d.get("fade_out") in (None, "", "auto") else float(d["fade_out"]),
                    duck=bool(d.get("duck", True)), loop=bool(d.get("loop", False)),
                    credit=str(d.get("credit") or ""), credit_pos=str(d.get("credit_pos") or ""),
                    credit_for=None if cf in (None, "") else float(cf),
@@ -380,9 +384,9 @@ class Sting:
             d["start"] = round(self.start, 3)
         if self.volume != 0.7:
             d["volume"] = self.volume
-        if self.fade_in != 0.6:
+        if self.fade_in is not None:
             d["fade_in"] = self.fade_in
-        if self.fade_out != 1.0:
+        if self.fade_out is not None:
             d["fade_out"] = self.fade_out
         if not self.duck:
             d["duck"] = False
@@ -563,6 +567,8 @@ class Output:
     fps: int = 30
     codec: str = "h264"             # h264 | hevc
     quality: str = "high"           # high | medium
+    hdr: bool = False               # export HDR (HLG, 10-bit HEVC): iPhone HDR clips keep their look, SDR clips and
+                                    # titles are placed at SDR brightness inside it; False = SDR (the HDR clips tone-mapped)
     filename: str = ""              # default: <project-name>.mp4
 
 

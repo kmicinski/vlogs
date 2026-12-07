@@ -385,13 +385,14 @@ def cmd_trim(cfg, a):
 
 def cmd_set(cfg, a):
     p = _project(cfg, a.project)
-    if a.seg == "audio":        # project-wide audio settings: polish=on|off denoise=10 match_levels=... target_lufs=...
+    if a.seg in ("audio", "output", "style"):        # project-wide settings: audio polish=on denoise=10 · output hdr=true codec=hevc · style transition=fade
+        sect = getattr(p, a.seg)
         for kv in a.pairs:
             k, _, v = kv.partition("=")
-            if not hasattr(p.audio, k):
-                sys.exit(f"unknown audio setting {k}")
-            cur = getattr(p.audio, k)
-            setattr(p.audio, k, v.lower() in ("1", "true", "yes", "on") if isinstance(cur, bool) else type(cur)(v))
+            if not hasattr(sect, k):
+                sys.exit(f"unknown {a.seg} setting {k}")
+            cur = getattr(sect, k)
+            setattr(sect, k, v.lower() in ("1", "true", "yes", "on") if isinstance(cur, bool) else (type(cur)(v) if cur is not None else v))
         p.save()
         print("ok")
         return
@@ -490,6 +491,11 @@ def cmd_group(cfg, a):
     p = _project(cfg, a.project)
     ids = [_seg(p, x).id for x in a.segs]
     try:
+        if a.cmd == "merge":        # vlog merge PROJ s3 s4: the pieces become one clip again
+            s = edits.merge_segments(p, ids)
+            p.save()
+            print(f"merged into {s.id} ({fmt_time(s.in_)} - {fmt_time(s.out)})")
+            return
         tag = edits.ungroup(p, ids) if a.cmd == "ungroup" else edits.group(p, ids)
     except ValueError as e:
         sys.exit(str(e))
@@ -888,6 +894,8 @@ def _progress(frac, secs):
 
 def cmd_render(cfg, a, mode):
     p = _project(cfg, a.project)
+    if getattr(a, "hdr", False):        # this run in HDR (the setting itself: vlog set PROJ output hdr=true)
+        p.output.hdr = True
     plan = render.build_plan(p, mode=mode)
     if a.dry_run:
         print(render.cmd_string(plan))
@@ -987,7 +995,7 @@ def main(argv=None):
     s = sub.add_parser("trim"); s.add_argument("project"); s.add_argument("seg"); s.add_argument("--in", dest="in_"); s.add_argument("--out"); s.set_defaults(fn=cmd_trim)
     s = sub.add_parser("set"); s.add_argument("project"); s.add_argument("seg"); s.add_argument("pairs", nargs="+"); s.add_argument("--force", action="store_true", help="polish=on even on a take from a good mic"); s.set_defaults(fn=cmd_set)
     s = sub.add_parser("rm"); s.add_argument("project"); s.add_argument("seg"); s.set_defaults(fn=cmd_rm)
-    for nm in ("group", "ungroup"):
+    for nm in ("group", "ungroup", "merge"):
         s = sub.add_parser(nm, help="segments the GUI selects, moves and deletes together"); s.add_argument("project"); s.add_argument("segs", nargs="+"); s.set_defaults(fn=cmd_group)
     s = sub.add_parser("unlink", help="a clip's sound becomes its own audio layer (the clip goes silent)"); s.add_argument("project"); s.add_argument("item", help="segment id"); s.set_defaults(fn=cmd_link)
     s = sub.add_parser("link", help="put an unlinked sound back on its clip"); s.add_argument("project"); s.add_argument("item", help="audio layer id (v2)"); s.set_defaults(fn=cmd_link)
@@ -1005,7 +1013,7 @@ def main(argv=None):
     s = sub.add_parser("analyze", help="local AI: who is in frame, what is said"); s.add_argument("project", nargs="?"); s.add_argument("--force", action="store_true"); s.set_defaults(fn=cmd_analyze)
     s = sub.add_parser("autocut", help="cut the stretches with nobody in frame"); s.add_argument("project", nargs="?"); s.add_argument("ids", nargs="*"); s.set_defaults(fn=cmd_autocut)
     for name, mode in (("preview", "preview"), ("render", "final")):
-        s = sub.add_parser(name); s.add_argument("project", nargs="?"); s.add_argument("--open", action="store_true"); s.add_argument("--dry-run", action="store_true"); s.add_argument("--workers", type=int, default=None, help="ffmpegs at once (default: one per core; 1 = single pass)")
+        s = sub.add_parser(name); s.add_argument("project", nargs="?"); s.add_argument("--open", action="store_true"); s.add_argument("--dry-run", action="store_true"); s.add_argument("--workers", type=int, default=None, help="ffmpegs at once (default: one per core; 1 = single pass)"); s.add_argument("--hdr", action="store_true", help="HDR export (HLG 10-bit HEVC): iPhone HDR clips keep their look")
         s.set_defaults(fn=lambda cfg, a, m=mode: cmd_render(cfg, a, m))
     s = sub.add_parser("serve"); s.add_argument("--port", type=int); s.add_argument("--host", default=None, help="address to listen on (default 127.0.0.1; KRISVIDEOS_HOST)"); s.add_argument("--open", action="store_true"); s.set_defaults(fn=cmd_serve)
     s = sub.add_parser("config"); s.add_argument("pairs", nargs="*"); s.set_defaults(fn=cmd_config)

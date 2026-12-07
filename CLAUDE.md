@@ -34,8 +34,13 @@ card with kicker "Daily Vlogs". The masthead lives in config (`masthead_image`) 
 `<project>/assets/`. A camera take recorded with the playhead at a segment's start is inserted in
 front of that segment (so recording at 0:00 puts Kris before the masthead); otherwise it appends.
 `project.stings` are the music: cues anchored to segment ids (`from`/`to`, `start` offset into the
-file, fade in/out, `loop`, `credit` text + `credit_pos`/`credit_for`); `render.sting_span` maps them
-to timeline times; they are mixed before the (legacy, looping) music bus and never duck clips.
+file, `fade_in`/`fade_out` — None = automatic (2026-11-20): `render.sting_fades` gives `STING_FADE_IN` 0.6 /
+`STING_FADE_OUT` 1.0 except none at an end where another cue starts or stops within 0.05 s, so cues stacked back to
+back and the pieces of a split join without a dip; a number forces it; the JSON carries the effective numbers plus
+`fade_in_auto`/`fade_out_auto`, PATCH with null/"" returns to automatic, the inspector's fields show "auto · n" when
+empty; `addMusic` no longer forces 1.5/2 s fades on a continuation — `loop`, `credit` text + `credit_pos`/`credit_for`); `render.sting_span` maps them
+to timeline times (a cue stops where the next segment crossfades in, so a cue on that segment never plays on top of it:
+Kris's end card faded in over 0.5 s and the same song played twice half a second apart, 2026-11-20); they are mixed before the (legacy, looping) music bus and never duck clips.
 `edits.split_segment`/`cut_range` keep a cue over both pieces of a split clip; `edits.split_sting`
 splits a cue at a timeline time into two seamless pieces (splitting the clip there), `continue_sting`
 /`last_cue_with` pick a song up where it stopped. Server: `POST stings` takes `from`/`to`, `range:
@@ -46,7 +51,8 @@ should keep going into the next clip" → `--continue` or change `to`. A credit 
 is drawn by `titles.render_credit` in a corner (`style.credit_position`/`credit_seconds` defaults)
 when the cue starts; `render.credit_spans` lists them. `project.music` (the green loop under
 everything) still exists for old projects; the GUI offers "Turn into music over the clips". GUI menu
-(`musicItems`, the last group of **+ Add**): "Continue the intro song here" is the default (target = marked range > selected clip >
+(`musicItems`, the last group of **+ Add**): "Continue the intro song here" is the default (target = marked range > the
+selected clips — with several selected, the whole span from the first to the last, `musicTarget().many` > the one selected clip >
 clip under the playhead), "Other music here…" opens `musicSheet` (song picker, `GET/POST
 /api/projects/{name}/songs`, draggable start window with audition).
 The intro sting comes from config `intro_sting`.
@@ -236,7 +242,13 @@ existing menu does**; a new feature gets one place.
 
 Timeline edits in output time live in `edits.py` (`split_segment`, `insert_index_at`, `title_at`,
 `cut_range`, `keep_range`, `set_in`): they keep overlays on their frames and move voiceovers with
-their pictures. Server: `POST /split` `/cut` `/keep`; `POST /segments` takes `in`/`out` and
+their pictures. Since 2026-11-20 a cut takes the sound with it: `_cut_voiceovers(p, a, b)` (called by `cut_range`
+with the span actually removed, and by `keep_range` for each of its spans, later span first — all on the old
+timeline, then `_remap_voiceovers` closes the gap) shortens a narration or unlinked-sound layer that runs into the
+range, drops the head of one that starts inside it (it then starts where the range started), splits one that spans
+it into two pieces with the middle gone (fresh v-id, `_layer_end` probes the file when there is no out point),
+and removes one that lies inside; `_music_follows_cut` re-anchors a cue to the first/last surviving segment of its
+span and drops a cue whose span is gone. Scratchpad test `test_cut_sound.py`. Server: `POST /split` `/cut` `/keep`; `POST /segments` takes `in`/`out` and
 `at_time` (insert at a timeline time, splitting there) and returns `new_id`. Imports take
 `add: false` (Immich jobs report `added`) so the GUI can open the clips in the trimmer instead.
 
@@ -463,8 +475,28 @@ with `tpad=stop=nf`; the sound read along with the picture gets `atrim=start=bac
 rounds to no frame. (2) ffmpeg 7.1's `adelay` stamps the silence it inserts with garbage pts when its input was seeked
 (`-ss`: an unlinked AAC take, a polished cache read from its in point), so the layer played at 0: every delay goes
 through `_delay(seconds)` = `adelay=…:all=1,asetpts=N/SR/TB`. Kind-clip layers also end at their out point
-(`atrim=duration`). Scratchpad tests: `test_vfr.py` (frame gaps / short footage, serial = parallel), `test_layers.py`
+(`atrim=duration`). (3, 2026-11-20) `sidechaincompress` closes its output the moment its main input ends and throws
+away whatever of that input is still queued (1-2 s, varying with thread timing): a single-pass export with narration had
+28-29 s of sound under a 30 s picture (the parallel export's audio-only pass happened not to). Every ducking site goes
+through `_duck(key, compressor, total)` = `apad` on the main input, the compressor, `atrim=duration=total`. Scratchpad tests: `test_vfr.py` (frame gaps / short footage, serial = parallel), `test_layers.py`
 (layer placement, raw and polished).
+
+HDR export (2026-11-20; Kris: iPhone clips "look like shit" after export — measured: the SDR export's tone-map equals
+Apple's own `avconvert` SDR conversion to within 1 % and the encoder loses < 1 dB, so the loss is HDR→SDR itself).
+`output.hdr: true` (GUI presets "HDR · 1080p HEVC" / "4K · HDR HEVC", `vlog render --hdr`, `vlog set PROJ output
+hdr=true`; `vlog set` now takes `audio|output|style` sections) makes `build_plan` run a 10-bit graph (`hdr_out`, `PIX`
+= `yuv420p10le`, every `overlay` gets `:format=yuv420p10` or it would drop to 8-bit): HLG sources pass through
+untouched (bit-identical through scale at the same size), PQ sources go `zscale` → HLG at 1000 nits
+(`_hdr_passthrough`), SDR videos get `TO_HLG_YUV` after their scale/pad and PNGs `TO_HLG_RGB` (zscale to BT.2020 HLG
+with `npl=203`: SDR white → 75 % HLG = 203 nits, BT.2408; measured 721/1023), RGBA overlays go through `png_frames`
+(split → alphaextract / colour via zscale → alphamerge, 8-bit: zimg drops alpha and alphamerge is 8-bit only), the
+final `HLG_TAGS` setparams, encoder `hw.hevc(br, ten_bit=True)` (Main 10 on VideoToolbox / NVENC / libx265) with `-pix_fmt p010le` at the full `br` (16 Mb/s
+at 1080p30) with BT.2020/arib-std-b67 flags. Previews stay SDR. The software SDR fallback `_hdr_chain("sw")` is now
+zscale + `tonemap=hable` (the old swscale options don't exist in this ffmpeg). zscale IS available in this ffmpeg
+(only drawtext is missing). Scratchpad test `test_hdr.py` (tags, frame count, white card / white clip at 721, caption
+drawn, HLG clip PSNR ≥ 38 dB vs source, serial = parallel, SDR still 709). Lens correction is skipped on HDR sources
+in either mode (8-bit filter). When Kris says "the iPhone clips look dull/washed out in the export" → the HDR preset
+(or explain SDR); "make it play everywhere" → an SDR preset.
 
 ## The server package (2026-12-03)
 `src/krisvideos/server/` is the web API (it was one 2,900-line `server.py` whose routes all lived inside a
@@ -705,7 +737,7 @@ old ones. `--last` re-applies `cache/plan.json` without planning.
   `filter_complex`; segments are joined pairwise with `concat` (cut) or `xfade`/`acrossfade`.
   Every segment must end at `settb=AVTB`, `yuv420p`, 48k stereo, with `fps=N` placed *after*
   trim/setpts/fade (those drop the constant-frame-rate flag and xfade then refuses the input).
-- This ffmpeg (Homebrew 9.x) has **no drawtext/zscale**: all text is Pillow PNG overlays
-  (`titles.py`), HDR→SDR goes through VideoToolbox `scale_vt` with a swscale fallback.
+- This ffmpeg (Homebrew 7.1) has **no drawtext** (zscale and tonemap are there): all text is Pillow PNG
+  overlays (`titles.py`), HDR→SDR goes through VideoToolbox `scale_vt` with a zscale/tonemap fallback.
 - `ffmpeg -vsync` is gone; use `-fps_mode`.
 - Rebuild the app bundle after moving the repo: `uv run python scripts/make_app.py`.

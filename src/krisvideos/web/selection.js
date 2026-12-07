@@ -67,6 +67,11 @@ async function groupSel() {
   const ids = selSegs().map(s => s.id); if (ids.length < 2) return toast('Select two or more clips first (⇧-click a range, ⌘-click to add)');
   await guard(async () => { const p = await api('POST', `/api/projects/${P.name}/segments/group`, { ids }); setProject(p); toast(`Grouped: they now select and move together · ⇧⌘G ungroups`); });
 }
+// adjacent pieces of the same clip (a split, or takes cut from one file) become one seamless clip again
+async function mergeSel() {
+  const ids = selSegs().map(s => s.id); if (ids.length < 2) return toast('Select the pieces to join first (⇧-click a range, ⌘-click to add)');
+  await guard(async () => { const p = await api('POST', `/api/projects/${P.name}/segments/merge`, { ids }); setProject(p); select(p.id); toast(`Merged into one clip`); });
+}
 async function ungroupSel() {
   const ids = selSegs().filter(s => s.group).map(s => s.id); if (!ids.length) return toast('Nothing grouped is selected');
   await guard(async () => { setProject(await api('POST', `/api/projects/${P.name}/segments/ungroup`, { ids })); toast('Ungrouped'); });

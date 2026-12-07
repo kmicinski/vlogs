@@ -347,6 +347,18 @@ def ungroup_segments(name: str, body: dict):
     return project_json(p)
 
 
+@app.post("/api/projects/{name}/segments/merge")
+def merge_segments(name: str, body: dict):
+    """Join adjacent pieces of the same clip back into one seamless clip; returns the project and the clip's id."""
+    p = load(name)
+    try:
+        s = edits.merge_segments(p, list(body.get("ids") or []))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    commit(p)
+    return project_json(p) | {"id": s.id}
+
+
 @app.post("/api/projects/{name}/reorder")
 def reorder(name: str, body: dict):
     p = load(name)

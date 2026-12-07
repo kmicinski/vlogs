@@ -418,8 +418,10 @@ def project_json(p: Project) -> dict:
     for m in p.stings:
         f = p.resolve(m.file)
         span = render.sting_span(layout, m) if layout else None
+        fades = render.sting_fades(p, layout, m) if layout else (m.fade_in or 0.0, m.fade_out or 0.0)
         md = m.to_dict() | {"id": m.id, "from": m.from_id, "to": m.to_id, "start": m.start, "volume": m.volume,
-                            "fade_in": m.fade_in, "fade_out": m.fade_out, "duck": m.duck, "loop": m.loop,
+                            "fade_in": fades[0], "fade_out": fades[1], "fade_in_auto": m.fade_in is None, "fade_out_auto": m.fade_out is None,
+                            "duck": m.duck, "loop": m.loop,
                             "credit": m.credit, "credit_pos": m.credit_pos, "credit_for": m.credit_for, "missing": not f.exists(),
                             "url": media_url(p, m.file) if f.exists() and not Path(m.file).is_absolute() else None,
                             "at": span[0] if span else None, "end": span[1] if span else None}

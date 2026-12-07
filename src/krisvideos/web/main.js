@@ -18,6 +18,7 @@ document.addEventListener('keydown', e => {
   if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); ctxActions.split(); return; }   // Premiere's "add edit"
   if (mod && e.key.toLowerCase() === 'a') { e.preventDefault(); selectAll(); return; }
   if (mod && e.key.toLowerCase() === 'g') { e.preventDefault(); e.shiftKey ? ungroupSel() : groupSel(); return; }
+  if (mod && e.key.toLowerCase() === 'j') { e.preventDefault(); mergeSel(); return; }
   if (mod && e.key.toLowerCase() === 'l') { e.preventDefault(); toggleLinkSel(); return; }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   const s = seg(); const fr = 1 / ((P.layout && P.layout.fps) || 30);
