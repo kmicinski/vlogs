@@ -338,6 +338,10 @@ def prepare(p: Project, src_rel: str, polish: bool = True) -> None:
     keyframe_gap(p, src_rel)
     if needs_proxy(info):
         make_proxy(p, src_rel)
+    try:
+        make_track(p, src_rel)                    # every filmstrip of the clip from here on is a few crops
+    except Exception as e:
+        print(f"[media] thumbnail track failed for {src_rel}: {e}")
     measure_loudness(src, p.cache_dir, "auto")    # + one-sided detection
     if p.audio.polish and info.has_audio:
         voice_filters(src, p.cache_dir, "auto", p.audio.denoise)   # loudness after the voice polish
@@ -354,13 +358,174 @@ def prepare_polish(p: Project, src_rel: str) -> None:
 
 
 def media_status(p: Project, src_rel: str) -> dict:
-    return {"proxy": proxy_path(p, src_rel).exists(), "thumb": thumb_path(p, src_rel).exists()}
+    return {"proxy": proxy_path(p, src_rel).exists(), "thumb": thumb_path(p, src_rel).exists(),
+            "track": track_path(p, src_rel).exists()}
+
+
+# --------------------------------------------------------------------------- thumbnail track
+TRACK_H = 96            # px: the frames kept in a clip's thumbnail track (the timeline's strips are 40 tall, the trimmer's 58)
+TRACK_MAX = 600         # frames per track at most: a 10-minute clip has one a second, a 2-hour one every 12 s
+TRACK_COLS = 20
+TRACK_VERSION = 1
+_track_inflight: set = set()
+_track_images: dict = {}        # path -> (mtime, Image): the tracks opened lately, decoded once
+
+
+def track_path(p: Project, src_rel: str) -> Path:
+    return p.cache_dir / (Path(src_rel).name + ".track.jpg")
+
+
+def _track_meta(p: Project, src_rel: str) -> dict | None:
+    """The track's description when it exists and belongs to the file as it is now."""
+    import json
+    f = track_path(p, src_rel)
+    try:
+        d = json.loads(f.with_suffix(".json").read_text())
+        st = p.resolve(src_rel).stat()
+        if d.get("v") == TRACK_VERSION and d.get("size") == st.st_size and d.get("mtime") == int(st.st_mtime) and f.exists():
+            return d
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def make_track(p: Project, src_rel: str, force: bool = False) -> Path | None:
+    """One small frame every `step` seconds of the clip, tiled into a single JPEG (`<name>.track.jpg` + `.json`),
+    made once in the background — from the proxy when there is one (8-bit, small, a keyframe every half second) —
+    so a filmstrip of any part of the clip at any width is a few crops instead of a decode. Kris's Sony file
+    (9.5 min of 10-bit 4:2:2 H.264, 3.8 GB) took 34 s to strip across, once per block width, so every move of the
+    block on the timeline ran another one and the box was pegged; from the track a strip takes ~30 ms."""
+    import json
+    src = p.resolve(src_rel)
+    if not force and _track_meta(p, src_rel):
+        return track_path(p, src_rel)
+    info = probe(src, p.cache_dir)
+    if not info.has_video or info.duration <= 0:
+        return None
+    pr = proxy_path(p, src_rel)
+    use = pr if pr.exists() else src
+    step = max(0.5, math.ceil(info.duration / TRACK_MAX * 2) / 2)
+    count = max(1, int(math.ceil(info.duration / step)))
+    cols = min(TRACK_COLS, count)
+    rows = int(math.ceil(count / cols))
+    fw = int(round(TRACK_H * info.width / max(1, info.height))) if info.width and info.height else TRACK_H
+    fw += fw % 2
+    out = track_path(p, src_rel)
+    p.cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f"{out.name}.{threading.get_ident()}.tmp.jpg")
+    tail = ["-an", "-vf", f"fps=1/{step:g},scale={fw}:{TRACK_H},tile={cols}x{rows}", "-frames:v", "1", "-q:v", "4", str(tmp)]
+    # keyframes only when they come at least as often as the track's frames (the proxy: every half second)
+    gop = PROXY_GOP / 30 if use is pr else keyframe_gap(p, src_rel)
+    skip = ["-skip_frame", "nokey"] if gop and gop <= step else []
+    head = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+    tries = ([head + hw.keyframe_decode_args() + skip + ["-i", str(use)] + tail] if hw.keyframe_decode_args() else [])
+    tries.append(head + skip + ["-i", str(use)] + tail)
+    r = None
+    for cmd in tries:
+        r = subprocess.run(_nice(cmd), capture_output=True, text=True)
+        if r.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+            break
+        tmp.unlink(missing_ok=True)
+    else:
+        raise RuntimeError(f"thumbnail track failed: {(r.stderr if r else '')[-300:]}")
+    tmp.replace(out)
+    st = src.stat()
+    out.with_suffix(".json").write_text(json.dumps({"v": TRACK_VERSION, "size": st.st_size, "mtime": int(st.st_mtime), "step": step,
+                                                    "count": count, "cols": cols, "rows": rows, "fw": fw, "fh": TRACK_H,
+                                                    "from": "proxy" if use is pr else "source"}))
+    with _prep_lock:
+        _track_images.pop(str(out), None)
+    return out
+
+
+def track_async(p: Project, src_rel: str) -> None:
+    """Build the clip's thumbnail track in the background (once; a clip that is being prepared gets it there)."""
+    key = (str(p.folder), src_rel)
+    with _prep_lock:
+        if key in _track_inflight:
+            return
+        _track_inflight.add(key)
+
+    def work():
+        try:
+            make_track(p, src_rel)
+        except Exception as e:
+            print(f"[media] thumbnail track failed for {src_rel}: {e}")
+        finally:
+            with _prep_lock:
+                _track_inflight.discard(key)
+    _pool.submit(work)
+
+
+def _track_image(path: Path):
+    from PIL import Image
+    st = path.stat().st_mtime
+    with _prep_lock:
+        hit = _track_images.get(str(path))
+    if hit and hit[0] == st:
+        return hit[1]
+    im = Image.open(path)
+    im.load()
+    im = im.convert("RGB")
+    with _prep_lock:
+        if len(_track_images) >= 8:
+            _track_images.clear()
+        _track_images[str(path)] = (st, im)
+    return im
+
+
+def _strip_from_track(p: Project, src_rel: str, tr: dict, n: int, start: float, dur: float, fw: int, height: int, out: Path) -> Path:
+    """The strip's frames cropped out of the track: frame i shows the track's frame nearest start + (i + ½)·dur/n."""
+    from PIL import Image
+    sheet = _track_image(track_path(p, src_rel))
+    cw, ch, cols, step, count = tr["fw"], tr["fh"], tr["cols"], tr["step"], tr["count"]
+    strip = Image.new("RGB", (fw * n, height))
+    for i in range(n):
+        k = min(count - 1, max(0, int(round((start + (i + 0.5) * dur / n) / step))))
+        cell = sheet.crop(((k % cols) * cw, (k // cols) * ch, (k % cols + 1) * cw, (k // cols + 1) * ch))
+        strip.paste(cell.resize((fw, height), Image.BILINEAR), (i * fw, 0))
+    tmp = out.with_name(f"{out.stem}.{threading.get_ident()}.tmp.jpg")
+    strip.save(tmp, "JPEG", quality=82)
+    tmp.replace(out)
+    return out
+
+
+def _strip_by_seeks(src: Path, info: MediaInfo, n: int, start: float, dur: float, fw: int, height: int, out: Path) -> bool:
+    """Many frames far apart and no track yet: seek to each one in its own ffmpeg, eight at a time, and paste them
+    (24 frames of the Sony file: 2 s; decoding every keyframe between them took 34 s)."""
+    from PIL import Image
+    last = max(0.0, (info.video_end or info.duration) - 0.2)
+    parts_dir = out.parent / f"{out.stem}.{threading.get_ident()}.parts"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+
+    def grab(i: int):
+        f = parts_dir / f"{i}.jpg"
+        t = min(last, start + (i + 0.5) * dur / n)
+        r = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{t:.3f}", "-i", str(src),
+                            "-frames:v", "1", "-vf", f"scale={fw}:{height}", "-q:v", "5", str(f)], capture_output=True)
+        return f if r.returncode == 0 and f.exists() and f.stat().st_size > 0 else None
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="strip") as ex:
+        parts = list(ex.map(grab, range(n)))
+    ok = all(parts)
+    if ok:
+        strip = Image.new("RGB", (fw * n, height))
+        for i, f in enumerate(parts):
+            strip.paste(Image.open(f).convert("RGB"), (i * fw, 0))
+        tmp = out.with_name(f"{out.stem}.{threading.get_ident()}.tmp.jpg")
+        strip.save(tmp, "JPEG", quality=82)
+        tmp.replace(out)
+    shutil.rmtree(parts_dir, ignore_errors=True)
+    return ok
+
+
+BROWSER_PIX_FMTS = ("", "yuv420p", "yuvj420p", "nv12")     # 8-bit 4:2:0 ("" = not known): 10-bit or 4:2:2 H.264 is not decoded by any browser
 
 
 def browser_playable(info: MediaInfo | None) -> bool:
-    """Can a browser <video> play the source file as-is (so it can stand in for the proxy)?"""
+    """Can a browser <video> play the source file as-is (so it can stand in for the proxy)? Kris's Sony writes
+    10-bit 4:2:2 H.264 at 1080p: a plain H.264 file by every other measure, and the browser showed nothing."""
     return bool(info and info.has_video and not info.hdr and info.codec in ("h264", "vp8", "vp9", "av1")
-                and max(info.width, info.height) <= 1920)
+                and max(info.width, info.height) <= 1920 and info.pix_fmt in BROWSER_PIX_FMTS)
 
 
 # --------------------------------------------------------------------------- loudness
@@ -738,6 +903,13 @@ def filmstrip(p: Project, src_rel: str, n: int = 8, start: float = 0.0, end: flo
     out.parent.mkdir(parents=True, exist_ok=True)
     fw = int(height * info.width / max(1, info.height)) if info.width and info.height else height
     fw += fw % 2
+    tr = _track_meta(p, src_rel)
+    if tr and dur / n >= tr["step"] / 2:              # the track has a frame for (nearly) every one the strip shows
+        return _strip_from_track(p, src_rel, tr, n, start, dur, fw, height, out)
+    if tr is None:
+        track_async(p, src_rel)                       # the next strip of this clip is a few crops
+    if n > SEEK_STRIP_MAX and dur / n >= 1.0 and _strip_by_seeks(src, info, n, start, dur, fw, height, out):
+        return out
     if n <= SEEK_STRIP_MAX:
         # a few frames (a timeline block shows 1-3): seek straight to each one instead of decoding everything
         # between them. With a keyframe every half second in the proxy that is ~0.1 s whatever the clip's

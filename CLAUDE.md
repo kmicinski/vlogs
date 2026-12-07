@@ -331,6 +331,17 @@ Measured on the real week vlog: load to network idle 16 s → 1.2 s; a cached st
 **Run tests and one-off scripts with the service's PATH** (`PATH=$HOME/.local/opt/ffmpeg/bin:$PATH`): the shell's
 `ffmpeg` is Ubuntu's 4.4, which fails on the iPhone's spatial-audio stream (`apac`) and on `anlmdn`, and makes
 different proxies. The service's stdout is not in the journal (no `[media] … failed` lines to grep).
+Filmstrips come from a clip's *thumbnail track* (2026-12-07; Kris: moving the 9.5-min Sony clip was "really slow" — every
+move changed the block's width, each width asked for a new strip, and a 24-frame strip of that 3.8 GB 10-bit 4:2:2 file
+decoded every keyframe across it: 34 s, several at once): `media.make_track` tiles one `TRACK_H` 96-px frame every `step`
+seconds (≤ `TRACK_MAX` 600 frames, from the proxy when there is one, keyframes only when they come at least that often) into
+`cache/<name>.track.jpg` + `.track.json` (`v, size, mtime, step, count, cols, rows, fw, fh`); `prepare` builds it after the
+proxy, `filmstrip` asks `track_async` for one the first time it has none; `_strip_from_track` crops the nearest frames
+(Pillow, the sheet kept decoded in `_track_images`: ~5 ms) whenever the strip's frames are ≥ step/2 apart, otherwise the
+seek paths: `_strip_by_seeks` (n > `SEEK_STRIP_MAX`, frames ≥ 1 s apart, no track yet: one ffmpeg per frame, 8 at a time,
+2 s for the Sony) or the one-ffmpeg multi-input seek. `probe` records `pix_fmt`/`profile` (`PROBE_VERSION` 2 re-reads older
+caches) and `browser_playable` wants `BROWSER_PIX_FMTS` (8-bit 4:2:0): the Sony's yuv422p10le H.264 looked like plain 1080p
+H.264, was handed to the browser as its own proxy and showed nothing — it gets a 540p proxy now. Test `dev/strip_check.py`.
 Preparing clips (`media.prepare`, run by `prepare_async` at low priority via `_nice`): thumbnail, loudness
 (`_audio_stats` uses `ebur128`, not `loudnorm`'s measuring mode which is 10× slower), the loudness after the
 voice polish measured *without* the denoiser (`voice_chain(..., measure=True)`: loudness-neutral, seconds per

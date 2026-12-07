@@ -31,6 +31,9 @@ class MediaInfo:
     video_end: float = 0.0   # where the picture stops (the sound of a browser take runs a little longer); 0 = unknown
     audio_index: int = 0     # which audio stream to use (`0:a:N`): the first one ffmpeg can decode (an iPhone clip
                              # also carries a spatial-audio stream, `apac`, that it cannot)
+    pix_fmt: str = ""        # the picture's sample format: a browser only decodes 8-bit 4:2:0 (yuv420p); Kris's Sony
+                             # writes 10-bit 4:2:2 H.264 (yuv422p10le), which looks like a plain 1080p H.264 file otherwise
+    profile: str = ""        # the codec profile as ffprobe names it ("High 4:2:2")
 
     @property
     def portrait(self) -> bool:
@@ -60,6 +63,9 @@ def _parse_fps(s: str | None) -> float:
     return float(s)
 
 
+PROBE_VERSION = 2            # cached probes older than this (no pix_fmt) are read again
+
+
 def probe(path: Path, cache_dir: Path | None = None) -> MediaInfo:
     path = Path(path)
     st = path.stat()
@@ -70,7 +76,7 @@ def probe(path: Path, cache_dir: Path | None = None) -> MediaInfo:
         if cache_file.exists():
             try:
                 d = json.loads(cache_file.read_text())
-                if d.get("size") == st.st_size and abs(d.get("mtime", 0) - st.st_mtime) < 1:
+                if d.get("size") == st.st_size and abs(d.get("mtime", 0) - st.st_mtime) < 1 and d.pop("v", 1) >= PROBE_VERSION:
                     d.pop("portrait", None)
                     return MediaInfo(**d)
             except Exception:
@@ -86,8 +92,9 @@ def probe(path: Path, cache_dir: Path | None = None) -> MediaInfo:
     fps = 0.0
     rotation = 0
     transfer = ""
-    codec = ""
+    codec = pix_fmt = profile = ""
     if v:
+        pix_fmt, profile = v.get("pix_fmt", "") or "", str(v.get("profile", "") or "")
         width, height = int(v.get("width", 0)), int(v.get("height", 0))
         fps = _parse_fps(v.get("avg_frame_rate")) or _parse_fps(v.get("r_frame_rate"))
         for sd in v.get("side_data_list", []) or []:
@@ -106,10 +113,10 @@ def probe(path: Path, cache_dir: Path | None = None) -> MediaInfo:
         path=str(path), duration=duration, width=width, height=height, fps=fps,
         has_audio=a is not None, has_video=v is not None, rotation=rotation, hdr=hdr,
         color_transfer=transfer, codec=codec, size=st.st_size, mtime=st.st_mtime, created=created, video_end=video_end,
-        audio_index=auds.index(a) if a is not None else 0,
+        audio_index=auds.index(a) if a is not None else 0, pix_fmt=pix_fmt, profile=profile,
     )
     if cache_file is not None:
-        cache_file.write_text(json.dumps(asdict(info)))
+        cache_file.write_text(json.dumps(asdict(info) | {"v": PROBE_VERSION}))
     return info
 
 
