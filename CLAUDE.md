@@ -197,6 +197,25 @@ import's untrimmed whole-file clip leaves the timeline). Flow: the file is impor
 undo step; `{dismiss: true}`; `GET …/pair?src=` lists matches). CLI `vlog pair PROJ FILE [--dry-run]`. Not built
 yet: pairing a scene take recorded with no webcam at all, re-pairing after more takes are made, multi-camera.
 Test: `v2/t/ui_pair.py` (10). When he says "use the Sony's footage for my talking bits" → `vlog pair PROJ file`.
+**The sync blip (2026-12-07; Kris: "I hit record on the camera, then I click record here and you emit a blip track …
+merge later by a unique click track / GUID for each clip", "a unique end blip too so in the camera we can cut it up and
+sync it exactly").** `blip.py` is the spec and the reader: `record/start {blip: true}` hands out a 16-bit code
+(`new_code`, in the manifest, returned as `blip`); the recorder (`playBlip` in recorder.js, option `#recBlip` /
+localStorage `kv.blip`, default on) plays seven 80 ms tones through the speakers on the recorder's `start` event — markers
+600 Hz then 3600 Hz, the code as four 4-bit tones on 1000 + k·150 Hz, a check tone (xor of the nibbles ^ 0x5) — and
+again with the markers reversed as the take ends (`stopRecording` plays the end blip, then stops ~0.8 s later;
+`REC.ending`). `blip.decode(path, cache_dir)` (Goertzel energy of the 18 tones, 20 ms windows every 10 ms; a marker =
+one bin holding ≥ 45 % of the energy for ≥ 40 ms, the other marker right after, symbols read mid-slot, check must
+agree; onset to ~1 ms from the marker's energy in 1 ms steps; cached `<name>.blips.json`) → `[{code, at, kind:
+start|end}]`; synthetic: ±3 ms through echoes/speech/noise/AAC, no false reads in speech + steady tones.
+`finalize_recording` cuts a clip take to between its blips (`in` = start + BLIP_LEN + 0.05, `out` = end − 0.05;
+response `blip: {code, heard}`). `pairing.find` reads the camera's blips first (`_blips`): a take whose code it heard gets
+`match(hint=lag, rate_hint=(cam span / take span))` (`how: "blip"`, score 1) — the exact step still refines to the sample,
+the blip rate is used when the take is too short to measure drift from its sound; the loudness search stays the
+fallback (`how: "sound"`). `pairs_json` carries `blips`, the bar says "by their sync blip"; `vlog blip FILE…` lists what a
+file heard; `vlog pair` prints "its sync blip". Not done: the voice recorder's takes (narrate.js) play no blip. Tests:
+`dev/blip_check.py` (synthetic, no server) and `dev/blip_e2e.py` (through the record routes, import and pair; needs a
+sandbox `KRISVIDEOS_CONFIG_DIR`).
 
 **Make clips · Mix, and takes past the end of the vlog (2026-12-02, evening).** Kris recorded himself in the voice
 recorder (scene Me) in a brand-new vlog and the take was cut off after 2.5 s: a take ended where the vlog ended and

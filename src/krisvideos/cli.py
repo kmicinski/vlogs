@@ -318,6 +318,17 @@ def cmd_over(cfg, a):
     p.save()
 
 
+def cmd_blip(cfg, a):
+    """List the sync blips heard in files (a camera's recording): the code of the take each one starts, and when."""
+    from . import blip
+    for f in a.files:
+        path = Path(f).expanduser()
+        if not path.exists():
+            sys.exit(f"not found: {f}")
+        hits = blip.decode(path)
+        print(f"{path.name}: " + (", ".join(f"{blip.code_str(b['code'])} at {fmt_time(b['at'])}" for b in hits) if hits else "no sync blip heard"))
+
+
 def cmd_pair(cfg, a):
     """A camera that recorded on its own: find the takes made in the app that its file also recorded (by sound)
     and use its picture for them."""
@@ -329,7 +340,8 @@ def cmd_pair(cfg, a):
         sys.exit(f"{src} has no sound in common with a take recorded here")
     for m in ms:
         drift = f", clock {((m.rate - 1) * 1e6):+.0f} ppm" if m.rate != 1 else ""
-        print(f"  {m.ref}: starts {fmt_time(m.lag)} into {Path(src).name} ({fmt_time(m.common)} in common, likeness {m.score:.2f}{drift}) -> {m.clips} clip(s), {m.layers} over the video")
+        how = "its sync blip" if m.how == "blip" else f"likeness {m.score:.2f}"
+        print(f"  {m.ref}: starts {fmt_time(m.lag)} into {Path(src).name} ({fmt_time(m.common)} in common, {how}{drift}) -> {m.clips} clip(s), {m.layers} over the video")
     if a.dry_run:
         return
     before = _snapshot(p)
@@ -988,6 +1000,7 @@ def main(argv=None):
     s = sub.add_parser("title-at"); s.add_argument("project"); s.add_argument("time"); s.add_argument("text"); s.add_argument("--sub"); s.add_argument("--dur", type=float, default=3.0); s.set_defaults(fn=cmd_title_at)
     s = sub.add_parser("cut", help="remove a stretch of the output timeline and close the gap"); s.add_argument("project"); s.add_argument("start"); s.add_argument("end"); s.add_argument("--one-track", action="store_true", help="only the clips: narration and videos over them keep their length (the default cuts the stretch out of every track)"); s.set_defaults(fn=cmd_cut)
     s = sub.add_parser("over", help="put clips over the video (track V2): the main track's sound carries on"); s.add_argument("project"); s.add_argument("what", nargs="+", help="clips on the timeline (s4 s5: they leave the main track), a video file (added over the video), or with --down a V2 video (b2: into the main track)"); s.add_argument("--at", help="timeline time they start at (default 0:00)"); s.add_argument("--in", dest="in_", help="file: start in the video"); s.add_argument("--out", help="file: end in the video"); s.add_argument("--speed", type=float); s.add_argument("--sound", type=float, help="its own sound, 0 (off, default) to 1"); s.add_argument("--down", action="store_true", help="put the V2 video(s) into the main track instead"); s.set_defaults(fn=cmd_over)
+    s = sub.add_parser("blip", help="list the sync blips heard in a file (which take each one starts, and when): checking a camera's recording"); s.add_argument("files", nargs="+"); s.set_defaults(fn=cmd_blip)
     s = sub.add_parser("pair", help="use a separately recorded camera's picture for the takes made in the app (matched by sound)"); s.add_argument("project"); s.add_argument("file", help="the camera's file (a path, or clips/NAME already in the vlog)"); s.add_argument("--dry-run", action="store_true", help="only say what matches"); s.set_defaults(fn=cmd_pair)
     s = sub.add_parser("split", help="split every track at a timeline time (the clip, narration, sounds, videos over the video)"); s.add_argument("project"); s.add_argument("time"); s.set_defaults(fn=cmd_split)
     s = sub.add_parser("keep", help="trim the clip(s) there to just that stretch"); s.add_argument("project"); s.add_argument("start"); s.add_argument("end"); s.set_defaults(fn=cmd_keep)

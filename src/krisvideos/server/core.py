@@ -275,7 +275,8 @@ def pairs_json(p: Project) -> list[dict]:
     for src, ms in pairs_read(p).items():
         live = [m for m in ms if m.get("ref") in used]
         if live and p.resolve(src).exists():
-            out.append({"src": src, "name": Path(src).name, "takes": len(live), "seconds": round(sum(m.get("common") or 0 for m in live), 1)})
+            out.append({"src": src, "name": Path(src).name, "takes": len(live), "seconds": round(sum(m.get("common") or 0 for m in live), 1),
+                        "blips": sum(1 for m in live if m.get("how") == "blip")})
     return out
 
 

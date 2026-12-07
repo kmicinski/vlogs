@@ -12,7 +12,7 @@ import yaml
 from fastapi import File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 
-from .. import edits, media, pairing, render
+from .. import blip, edits, media, pairing, render
 from ..probe import probe
 from ..project import CHANNELS, Pip, Project, Segment, box4, polish_value
 from ..timeutil import parse_time
@@ -82,7 +82,7 @@ def finalize_recording(p: Project, m: dict) -> dict:
             print(f"[record] camera stream of {m['id']} could not be converted: {e}")
     p = load(p.name)
     marks = sorted(max(0.0, float(t)) for t in m.get("markers") or [])
-    punched, span, grew, made = None, None, 0.0, "voice"
+    punched, span, grew, made, blipped = None, None, 0.0, "voice", False
     if m["kind"] == "voiceover":
         at0 = max(0.0, float(m.get("at") or 0))
         fd = file_duration(p, rel)
@@ -204,6 +204,20 @@ def finalize_recording(p: Project, m: dict) -> dict:
         seg = p.add_clip(rel, at=at) if m.get("add", True) else None
         if seg is not None and m.get("fit") in ("cover", "contain"):
             seg.fit = m["fit"]
+        if seg is not None and m.get("blip"):
+            # the sync blips the speakers played as the take started and ended: the clip begins just after the first
+            # and ends just before the last (a camera's file is lined up to them by pairing.find, which hears them in both)
+            try:
+                heard = [b for b in blip.decode(p.resolve(rel), p.cache_dir) if b["code"] == m["blip"]]
+            except Exception:
+                heard = []
+            blipped = bool(heard)
+            starts = [b for b in heard if b.get("kind") == "start"]
+            ends = [b for b in heard if b.get("kind") == "end"]
+            if starts:
+                seg.in_ = round(starts[0]["at"] + blip.BLIP_LEN + 0.05, 3)
+            if ends and ends[-1]["at"] - 0.05 > seg.in_ + 0.5:
+                seg.out = round(ends[-1]["at"] - 0.05, 3)
         if seg is not None and marks:
             seg.markers = [round(t, 3) for t in marks]
         if seg is not None and m.get("mic"):
@@ -232,6 +246,8 @@ def finalize_recording(p: Project, m: dict) -> dict:
     ppart.unlink(missing_ok=True)
     (rec_dir(p) / f"{m['id']}.json").unlink(missing_ok=True)
     out = {"added": rel, "id": new_id, "markers": len(marks), "project": project_json(p)}
+    if m.get("blip"):
+        out["blip"] = {"code": blip.code_str(m["blip"]), "heard": blipped}
     if m["kind"] == "voiceover" and m.get("punch"):
         out["punched"] = punched
     if m["kind"] == "voiceover":
@@ -252,7 +268,8 @@ def record_start(name: str, body: dict):
          "cam": str(body.get("cam") or "")[:80],     # the camera's device label, kept on the clip like a mic name
          "punch": bool(body.get("punch")),           # the voice recorder: the take replaces the narration under it
          "until": float(body["until"]) if body.get("until") is not None else None,   # ... and is cut to end here (a marked stretch)
-         "replaces": str(body.get("replaces") or "")[:200]}   # ... and this earlier take's file goes (a redo)
+         "replaces": str(body.get("replaces") or "")[:200],   # ... and this earlier take's file goes (a redo)
+         "blip": blip.new_code() if body.get("blip") else None}   # the sync blip the page plays as it starts (blip.py): a camera rolling on its own records it too
     (rec_dir(p) / f"{rid}.part").write_bytes(b"")
     pb = body.get("pip")
     if isinstance(pb, dict):      # a second stream (the camera over a screen recording, or the other way round)
@@ -262,7 +279,7 @@ def record_start(name: str, body: dict):
                     "offset": 0.0, "bytes": 0, "seq": 0, "pos": str(pb.get("pos") or "br")}
         (rec_dir(p) / f"{rid}.pip.part").write_bytes(b"")
     rec_save_manifest(p, m)
-    return {"id": rid}
+    return {"id": rid, "blip": m["blip"]}
 
 
 @app.post("/api/projects/{name}/record/{rid}/chunk")

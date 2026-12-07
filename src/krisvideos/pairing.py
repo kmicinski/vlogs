@@ -22,7 +22,7 @@ import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import edits, render
+from . import blip, edits, render
 from .probe import probe
 from .project import Project
 
@@ -46,6 +46,7 @@ class Match:
     common: float       # seconds the two share
     clips: int = 0      # main-track clips that would take the camera's picture
     layers: int = 0     # videos over the video that would
+    how: str = "sound"  # what found it: "blip" (the take's sync blip heard in the camera's file) or "sound" (the loudness search)
 
 
 def _np():
@@ -161,21 +162,38 @@ def exact(take_path: Path, cam_path: Path, t: float, lag: float, cache_dir: Path
     return cs + k / SR - t                               # the exact lag at take time t
 
 
-def match(take_path: Path, cam_path: Path, cache_dir: Path | None = None) -> Match | None:
-    """Is the camera's file a second recording of this take, and exactly where? None when it is not."""
-    te, ce = envelope(take_path, cache_dir), envelope(cam_path, cache_dir)
-    hit = coarse(te, ce)
-    if hit is None:
-        return None
-    lag, score, peak, common = hit
-    if score < MIN_SCORE or peak < MIN_PEAK or common < MIN_COMMON:
-        return None
+def match(take_path: Path, cam_path: Path, cache_dir: Path | None = None, hint: float | None = None,
+          rate_hint: float | None = None) -> Match | None:
+    """Is the camera's file a second recording of this take, and exactly where? None when it is not.
+    `hint` = the lag already known from the take's sync blip heard in the camera's file (blip.py): the coarse
+    search is skipped and only the exact offset (and the drift) is measured around it; `rate_hint` = the clocks'
+    rate from the start and end blips, used when the take is too short to measure the drift from its sound."""
+    how = "sound"
+    if hint is None:
+        te, ce = envelope(take_path, cache_dir), envelope(cam_path, cache_dir)
+        hit = coarse(te, ce)
+        if hit is None:
+            return None
+        lag, score, peak, common = hit
+        if score < MIN_SCORE or peak < MIN_PEAK or common < MIN_COMMON:
+            return None
+    else:
+        try:
+            td = probe(take_path, cache_dir).duration or 0.0
+            cd = probe(cam_path, cache_dir).duration or 0.0
+        except Exception:
+            return None
+        lag, score, how = hint, 1.0, "blip"
+        common = min(td, cd - lag) - max(0.0, -lag)
+        if common < 1.0:
+            return None
     # the exact offset near the start and near the end of what they share: the difference is the clocks' drift
     t0 = max(0.0, -lag) + 0.5
     t1 = t0 + common - 1.0
     a = exact(take_path, cam_path, t0, lag, cache_dir)
     if a is None:
-        return Match(ref="", lag=round(lag, 3), rate=1.0, score=round(score, 3), common=round(common, 2))   # to 5 ms
+        rate = rate_hint if rate_hint is not None and abs(rate_hint - 1.0) <= MAX_DRIFT else 1.0
+        return Match(ref="", lag=round(lag, 3), rate=round(rate, 7), score=round(score, 3), common=round(common, 2), how=how)   # to 5 ms (a blip: ~1 ms)
     rate, lag0 = 1.0, a
     if t1 - REFINE - t0 > 30.0:                          # long enough for drift to be measurable (and to matter)
         b = exact(take_path, cam_path, t1 - REFINE, lag, cache_dir)
@@ -184,7 +202,10 @@ def match(take_path: Path, cam_path: Path, cache_dir: Path | None = None) -> Mat
             if abs(r) <= MAX_DRIFT:
                 rate = 1.0 + r
                 lag0 = a - r * t0                        # camera time = t * rate + lag0
-    return Match(ref="", lag=round(lag0, 4), rate=round(rate, 7), score=round(score, 3), common=round(common, 2))
+    if rate == 1.0 and rate_hint is not None and abs(rate_hint - 1.0) <= MAX_DRIFT:
+        rate = rate_hint                                 # the two blips, a millisecond each: good to a few ppm over minutes
+        lag0 = a - (rate - 1.0) * t0
+    return Match(ref="", lag=round(lag0, 4), rate=round(rate, 7), score=round(score, 3), common=round(common, 2), how=how)
 
 
 def takes(p: Project, cam_rel: str) -> list[str]:
@@ -197,17 +218,44 @@ def takes(p: Project, cam_rel: str) -> list[str]:
     return out
 
 
+def _blips(path: Path, cache_dir: Path, label: str) -> dict[int, dict[str, float]]:
+    """The sync blips heard in a file: code -> {"start": seconds, "end": seconds} (the first of each)."""
+    out: dict[int, dict[str, float]] = {}
+    try:
+        for b in blip.decode(path, cache_dir):
+            out.setdefault(b["code"], {}).setdefault(b.get("kind", "start"), b["at"])
+    except Exception as e:
+        print(f"[pairing] blips of {label}: {e}")
+    return out
+
+
 def find(p: Project, cam_rel: str) -> list[Match]:
     """Every take of the vlog the camera's file also recorded, with how many clips / videos over the video would
     take its picture."""
     cam = p.resolve(cam_rel)
+    heard = _blips(cam, p.cache_dir, cam_rel)                # the sync blips the camera heard: code -> {start: when, end: when}
     out = []
     for rel in takes(p, cam_rel):
         f = p.resolve(rel)
         if not f.exists():
             continue
+        hint = rate = None
+        if heard:                                            # the take's own blips: its start and its end
+            for code, mine in _blips(f, p.cache_dir, rel).items():
+                h = heard.get(code)
+                if not h:
+                    continue
+                for k in ("start", "end"):
+                    if k in h and k in mine:
+                        hint = h[k] - mine[k]
+                        break
+                if all(k in h and k in mine for k in ("start", "end")) and mine["end"] - mine["start"] > 1.0:
+                    rate = (h["end"] - h["start"]) / (mine["end"] - mine["start"])
+                break
         try:
-            m = match(f, cam, p.cache_dir)
+            m = match(f, cam, p.cache_dir, hint=hint, rate_hint=rate) if hint is not None else None
+            if m is None:
+                m = match(f, cam, p.cache_dir)
         except Exception as e:
             print(f"[pairing] {rel} vs {cam_rel}: {e}")
             m = None

@@ -228,7 +228,7 @@ function paintPairs() {
   const bar = $('#pairBar'), pr = (P.pairs || [])[0];
   if (!pr) { bar.classList.add('hidden'); return; }
   bar.classList.remove('hidden');
-  $('.msg', bar).textContent = `${pr.name} also recorded ${pr.takes === 1 ? 'a take' : `${pr.takes} takes`} you made here (${fmt(pr.seconds)})`;
+  $('.msg', bar).textContent = `${pr.name} also recorded ${pr.takes === 1 ? 'a take' : `${pr.takes} takes`} you made here (${fmt(pr.seconds)}${pr.blips ? ', by their sync blip' : ''})`;
   $('#pairUse').onclick = () => guard(async () => { const p = await api('POST', `/api/projects/${P.name}/pair`, { src: pr.src }); setProject(p); toast(`Your picture now comes from ${pr.name}, lined up by its sound; the sound is still your microphone's · ⌘Z undoes`); });
   $('#pairNo').onclick = () => guard(async () => setProject(await api('POST', `/api/projects/${P.name}/pair`, { src: pr.src, dismiss: true })));
 }

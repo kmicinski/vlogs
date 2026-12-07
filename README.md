@@ -106,6 +106,16 @@ timeline shows a pink **+** above each marker on the pictures lane. Click it to 
 for that spot (they're placed one after another from the marker), or jump between markers with
 `,` / `.` and paste (⌘V) or drop pictures there. `M` adds or removes a marker at the playhead.
 
+**A better camera rolling on its own (its SD card):** leave *sync blip for a camera rolling on its own* ticked
+in the recorder's options. The moment a take starts recording, the speakers play a short tone sequence that
+carries a code of that take, and another as it ends; the clip is cut to between the two. Your camera, recording
+in the room, hears both. Drop its file into the vlog later like any clip: the editor says which takes it also
+recorded ("… by their sync blip") and **Use its picture** puts the camera's footage in place of the webcam's for
+exactly those stretches, lined up to the millisecond from the blips (the clock drift between the devices comes
+from the two blips too), while the sound stays your microphone's. `vlog blip FILE` lists the blips a file heard;
+`vlog pair PROJ FILE` does the pairing from the command line. A take recorded without the blip is still found by
+its sound alone.
+
 - **Camera clip**: a talking-head segment that lands on the timeline like any other clip.
   "Crop to fill frame" (default for portrait vlogs) center-crops a 16:9 camera into 9:16.
 - **Screen**: share a screen or a window (the browser's picker; the *Screen* tab) and talk over

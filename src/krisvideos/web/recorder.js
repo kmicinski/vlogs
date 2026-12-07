@@ -51,7 +51,7 @@ async function openRecorder(mode = 'clip') {
       <div class="recgrid">
         ${field('Camera', '<select id="recCam"></select><div class="muted lens-cam" id="recLens"></div>')}${field('Microphone', '<select id="recMic"></select>')}
         ${field('Quality', '<select id="recQ"><option value="1080">1080p</option><option value="720">720p</option><option value="2160">4K (if supported)</option></select>')}
-        ${field('Options', `<div class="inline"><label class="check" style="margin:0"><input type="checkbox" id="recMirror" checked> mirror</label><label class="check" style="margin:0"><input type="checkbox" id="recCover" ${portrait ? 'checked' : ''}> crop to fill</label></div>`)}
+        ${field('Options', `<div class="inline"><label class="check" style="margin:0"><input type="checkbox" id="recMirror" checked> mirror</label><label class="check" style="margin:0"><input type="checkbox" id="recCover" ${portrait ? 'checked' : ''}> crop to fill</label><label class="check" style="margin:0" title="A short tone sequence through the speakers as the take starts, carrying a code of its own. A camera recording on its own (its SD card) hears it too: when you import its file later, the app knows which take it is and lines its picture up to the millisecond. Another one plays as the take ends; the clip is cut to between the two."><input type="checkbox" id="recBlip" ${recBlipOn() ? 'checked' : ''}> sync blip for a camera rolling on its own</label></div>`)}
       </div>
     </div>
     <aside class="mk-side"><h3>Clips you've made</h3><div id="recList"></div><div id="recSum" class="muted"></div></aside>
@@ -69,6 +69,7 @@ async function openRecorder(mode = 'clip') {
   $$('#recLayout button').forEach(b => b.onclick = () => { if (isRecording()) return; lsSet('kv.recLayout', b.dataset.k); $$('#recLayout button').forEach(x => x.classList.toggle('on', x === b)); startPreview(); });
   $$('#recPos button').forEach(b => b.onclick = () => { if (isRecording()) return; lsSet('kv.recPos', b.dataset.p); $$('#recPos button').forEach(x => x.classList.toggle('on', x === b)); applyRecLayout(); });
   $('#recMirror').addEventListener('change', applyRecLayout);
+  $('#recBlip').onchange = e => lsSet('kv.blip', e.target.checked ? '1' : '0');
   $('#recQ').onchange = startPreview; $('#recMirror').onchange = e => $('#recPreview').classList.toggle('nomirror', !e.target.checked);
   $('#recGo').onclick = () => { $('#recGo').blur(); recToggle(); };
   $('#recMark').onclick = () => { $('#recMark').blur(); recMarker(); };
@@ -288,7 +289,7 @@ async function startRecording() {
   // what gets recorded: the camera/mic stream, or for a screen take the shared screen (+ the camera as a
   // second stream, the inset) with the mic (+ computer sound) on both so either can be the main picture later
   const cam = selectedCamLabel();
-  let mainStream = REC.stream, pipStream = null, body = { kind: REC.mode, at: REC.playFrom, fit: $('#recCover').checked ? 'cover' : 'contain', mime, mic: selectedMicLabel(), cam };
+  let mainStream = REC.stream, pipStream = null, body = { kind: REC.mode, at: REC.playFrom, fit: $('#recCover').checked ? 'cover' : 'contain', mime, mic: selectedMicLabel(), cam, blip: recBlipOn() };
   if (recIsScreen()) {
     if (!REC.screen) return toast('Choose a screen or window first', true);
     const src = recSources(), L = recLayoutBoxes();
@@ -297,10 +298,10 @@ async function startRecording() {
     mainStream = new MediaStream([src.main, ...(audio ? [audio] : [])]);
     if (src.pip) pipStream = new MediaStream([src.pip, ...(audio ? [audio.clone()] : [])]);
     const boxObj = b => b ? { x: b[0], y: b[1], w: b[2], h: b[3] } : null;
-    body = { kind: 'clip', at: REC.playFrom, fit: src.mainIsCam ? 'cover' : 'contain', mime, name: src.roles.main, box: boxObj(L.box), mic: selectedMicLabel(), cam,
+    body = { kind: 'clip', at: REC.playFrom, fit: src.mainIsCam ? 'cover' : 'contain', mime, name: src.roles.main, box: boxObj(L.box), mic: selectedMicLabel(), cam, blip: recBlipOn(),
              pip: pipStream ? { name: src.roles.pip, mime, box: boxObj(L.pip), shape: L.shape, fit: 'cover' } : null };
   }
-  try { const r = await api('POST', `/api/projects/${P.name}/record/start`, body); REC.session = r.id; }
+  try { const r = await api('POST', `/api/projects/${P.name}/record/start`, body); REC.session = r.id; REC.blip = r.blip || null; }
   catch (e) { return toast('Could not start a recording session: ' + e.message, true); }
   REC.seq = REC.seq2 = 0; REC.bytes = 0; REC.failed = 0; REC.chunks = []; REC.kept = 0; REC.queue = REC.queue2 = Promise.resolve(); REC.markers = []; REC.t0 = {};
   if ($('#recMark')) { $('#recMark').disabled = false; $('#recMarks').textContent = ''; }
@@ -322,6 +323,7 @@ async function startRecording() {
     REC.recorder2.onstart = () => { REC.t0.pip = performance.now(); sync(); };
   }
   REC.start = performance.now();
+  if (REC.blip) REC.recorder.addEventListener('start', () => playBlip(REC.blip), { once: true });   // inside the take from its first samples
   REC.recorder.start(500);
   if (REC.recorder2) REC.recorder2.start(500);
   $('#recGo').classList.add('on');
@@ -330,6 +332,25 @@ async function startRecording() {
   const audioTrack = REC.stream.getAudioTracks()[0];
   if (audioTrack) audioTrack.onended = () => { if (REC.recorder && REC.recorder.state === 'recording') { flashWarn('⚠ Microphone disconnected', 'Recording stopped; the take so far is saved'); stopRecording(); } };
   REC.timer = setInterval(() => { const el = $('#recTime'); if (!el) return; el.textContent = fmt((performance.now() - REC.start) / 1000); $('#recStatus').textContent = REC.failed ? `⚠ ${REC.failed} chunk(s) not saved yet` : `saved ${(REC.bytes / 1e6).toFixed(1)} MB`; }, 250);
+}
+// The sync blip (blip.py is the spec and reads it back): seven tones of 80 ms through the speakers the moment the take
+// starts recording — a low and a high marker, the take's 16-bit code as four 4-bit tones (1000 + k·150 Hz), a check
+// tone; again with the markers reversed as the take ends. The take and a camera rolling in the room both record them;
+// the import cuts the camera's file to the takes and lines them up by them (pairing.find).
+const recBlipOn = () => lsGet('kv.blip', '1') === '1';
+const BLIP = { sym: 0.08, pre: 600, pre2: 3600, f0: 1000, df: 150 };
+function blipTones(code, end) { const nib = [12, 8, 4, 0].map(s => (code >> s) & 15); return [...(end ? [BLIP.pre2, BLIP.pre] : [BLIP.pre, BLIP.pre2]), ...nib.map(k => BLIP.f0 + k * BLIP.df), BLIP.f0 + ((nib[0] ^ nib[1] ^ nib[2] ^ nib[3]) ^ 5) * BLIP.df]; }
+function playBlip(code, end = false) {         // end: the markers the other way round, as the take ends
+  if (!code) return;
+  try {
+    const c = REC.ctx || (REC.ctx = new AudioContext()); if (c.state === 'suspended') c.resume().catch(() => { });
+    const t0 = c.currentTime + 0.05, g = c.createGain(); g.gain.value = 0.6; g.connect(c.destination);
+    blipTones(code, end).forEach((f, i) => {
+      const o = c.createOscillator(), e = c.createGain(), a = t0 + i * BLIP.sym, b = a + BLIP.sym;
+      o.frequency.value = f; e.gain.setValueAtTime(0, a); e.gain.linearRampToValueAtTime(1, a + 0.005); e.gain.setValueAtTime(1, b - 0.005); e.gain.linearRampToValueAtTime(0, b);
+      o.connect(e).connect(g); o.start(a); o.stop(b + 0.01);
+    });
+  } catch { }
 }
 async function sendChunk(seq, blob, attempt = 0, track = 'main') {
   try { const r = await api('POST', `/api/projects/${P.name}/record/${REC.session}/chunk?seq=${seq}&track=${track}`, blob); if (track === 'main') REC.bytes = r.bytes; REC.failed = 0; }
@@ -351,7 +372,14 @@ window.addEventListener('keydown', e => {
   if (!e.repeat) recMarker();
 }, true);
 window.addEventListener('keyup', e => { if (e.key === ' ' && REC.recorder && REC.recorder.state === 'recording') { e.preventDefault(); e.stopPropagation(); } }, true);
-function stopRecording() { clearInterval(REC.timer); if ($('#recMark')) $('#recMark').disabled = true; $('#recGo') && $('#recGo').classList.remove('on'); $('#recMicBadge') && $('#recMicBadge').classList.add('hidden'); if (REC.recorder2 && REC.recorder2.state === 'recording') REC.recorder2.stop(); if (REC.recorder && REC.recorder.state === 'recording') REC.recorder.stop(); }
+function stopRecording() {
+  if (REC.ending) return;
+  if (REC.blip && REC.recorder && REC.recorder.state === 'recording') {   // the end blip first, inside the take; then stop
+    REC.ending = true; playBlip(REC.blip, true); $('#recStatus') && ($('#recStatus').textContent = 'end blip…');
+    setTimeout(() => { REC.ending = false; REC.blip = null; stopRecording(); }, Math.round(BLIP.sym * 7 * 1000) + 250);
+    return;
+  }
+  clearInterval(REC.timer); if ($('#recMark')) $('#recMark').disabled = true; $('#recGo') && $('#recGo').classList.remove('on'); $('#recMicBadge') && $('#recMicBadge').classList.add('hidden'); if (REC.recorder2 && REC.recorder2.state === 'recording') REC.recorder2.stop(); if (REC.recorder && REC.recorder.state === 'recording') REC.recorder.stop(); }
 async function finishRecording() {
   try { await finishRecording1(); }
   finally { if (REC.leave) { REC.leave = false; closeRecorder(); } }     // he switched to Mix mid-clip: the clip is kept, then the page goes
