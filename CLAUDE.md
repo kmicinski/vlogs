@@ -350,6 +350,12 @@ seek paths: `_strip_by_seeks` (n > `SEEK_STRIP_MAX`, frames ≥ 1 s apart, no tr
 2 s for the Sony) or the one-ffmpeg multi-input seek. `probe` records `pix_fmt`/`profile` (`PROBE_VERSION` 2 re-reads older
 caches) and `browser_playable` wants `BROWSER_PIX_FMTS` (8-bit 4:2:0): the Sony's yuv422p10le H.264 looked like plain 1080p
 H.264, was handed to the browser as its own proxy and showed nothing — it gets a 540p proxy now. Test `dev/strip_check.py`.
+A clip's sound alone: `media.make_audio` → `cache/<name>.audio.m4a` (AAC copied, else encoded; faststart), built by `prepare`
+after the track and by `audio_async` when `project_json` meets a kind-clip layer without one; the layer's `url` is that file
+(the live player's <audio> for an unlinked take used to be the take itself, 848 MB of video, one element per piece), and
+`waveform` decodes from it. HEIC pictures are converted by Pillow (+pillow-heif if installed) or ffmpeg, sips last
+(`server.timeline._browser_image`; the sips-only version 500'd on sonic). The console prints `[kv] POST …/split 63 ms ·
+render 41 ms` for every edit (`PERF` in app.js: the server's part, then the page's) so slowness can be told apart.
 Preparing clips (`media.prepare`, run by `prepare_async` at low priority via `_nice`): thumbnail, loudness
 (`_audio_stats` uses `ebur128`, not `loudnorm`'s measuring mode which is 10× slower), the loudness after the
 voice polish measured *without* the denoiser (`voice_chain(..., measure=True)`: loudness-neutral, seconds per

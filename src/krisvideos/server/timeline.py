@@ -32,14 +32,37 @@ def _asset_dest(p: Project, name: str, size: int | None = None) -> Path:
 
 
 def _browser_image(path: Path) -> Path:
-    """HEIC/HEIF (iPhone photos) -> JPEG next to it, so browsers and Pillow can use it."""
+    """HEIC/HEIF (iPhone photos) -> JPEG next to it, so browsers and Pillow can use it. Pillow with pillow-heif when
+    it is installed, else ffmpeg (its heif demuxer + HEVC decoder), else macOS's sips: on sonic (Linux) the sips-only
+    version left every picture Kris added as a 500 and "a little red bubble" (2026-12-07)."""
     if path.suffix.lower() not in (".heic", ".heif"):
         return path
     jpg = path.with_suffix(".jpg")
     if not jpg.exists():
-        r = subprocess.run(["sips", "-s", "format", "jpeg", str(path), "--out", str(jpg)], capture_output=True, text=True)
-        if r.returncode != 0 or not jpg.exists():
-            raise HTTPException(400, f"could not convert {path.name}: {r.stderr.strip()[:200]}")
+        errs = []
+        try:
+            from PIL import Image, ImageOps
+            try:
+                import pillow_heif  # noqa: F401  (registers the HEIF opener when installed)
+                pillow_heif.register_heif_opener()
+            except ImportError:
+                pass
+            im = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+            im.save(jpg, "JPEG", quality=92)
+        except Exception as e:
+            errs.append(f"Pillow: {str(e)[:120]}")
+        if not jpg.exists():
+            r = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(path), "-frames:v", "1",
+                                "-update", "1", "-q:v", "2", str(jpg)], capture_output=True, text=True)
+            if r.returncode != 0 or not jpg.exists():
+                jpg.unlink(missing_ok=True)
+                errs.append(f"ffmpeg: {r.stderr.strip()[:120]}")
+        if not jpg.exists() and shutil.which("sips"):
+            r = subprocess.run(["sips", "-s", "format", "jpeg", str(path), "--out", str(jpg)], capture_output=True, text=True)
+            if r.returncode != 0 or not jpg.exists():
+                errs.append(f"sips: {r.stderr.strip()[:120]}")
+        if not jpg.exists():
+            raise HTTPException(400, f"could not convert {path.name} to JPEG ({'; '.join(errs)})")
     path.unlink(missing_ok=True)
     return jpg
 

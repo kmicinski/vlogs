@@ -40,12 +40,16 @@ const clock = { t0: 0, wall: 0 };
 const LIVE = { noVoice: false, duck: false, forceLive: false };
 
 // ================================================================== helpers
+// how long edits take, in the console: "[kv] POST /api/…/split 63 ms · render 41 ms" (the server's part, then the page's)
+const PERF = { last: null };
 async function api(method, url, body, raw = false) {
   const opts = { method, headers: {} };
   if (body instanceof FormData) opts.body = body;
   else if (body instanceof Blob) { opts.body = body; opts.headers['Content-Type'] = 'application/octet-stream'; }
   else if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+  const t0 = performance.now();
   const r = await fetch(url, opts);
+  if (method !== 'GET') PERF.last = { what: `${method} ${url.replace(/^\/api\/projects\/[^/]+/, '')}`, server: performance.now() - t0, at: performance.now() };
   if (!r.ok) { let msg = r.statusText; try { const j = await r.json(); msg = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch { } const e = new Error(msg); e.status = r.status; throw e; }
   return raw ? r : r.json();
 }
@@ -198,6 +202,14 @@ function anchoredTime(a) {
   return s.placed.start + clamp(off, 0, Math.max(0, s.placed.duration - 1 / 30));
 }
 function setProject(p) {
+  const t0 = performance.now();
+  try { setProjectNow(p); }
+  finally {
+    const n = PERF.last; PERF.last = null;
+    if (n && performance.now() - n.at < 5000) console.info(`[kv] ${n.what} ${n.server.toFixed(0)} ms · render ${(performance.now() - t0).toFixed(0)} ms`);
+  }
+}
+function setProjectNow(p) {
   const anchor = P && p && P.name === p.name ? playheadAnchor() : null;
   P = p;
   for (const id of [...SELS]) if (!P.timeline.some(s => s.id === id) && !(P.voiceovers || []).some(v => v.id === id)) SELS.delete(id);

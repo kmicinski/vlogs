@@ -342,6 +342,10 @@ def prepare(p: Project, src_rel: str, polish: bool = True) -> None:
         make_track(p, src_rel)                    # every filmstrip of the clip from here on is a few crops
     except Exception as e:
         print(f"[media] thumbnail track failed for {src_rel}: {e}")
+    try:
+        make_audio(p, src_rel)                    # its sound alone, for the live player when the sound is unlinked
+    except Exception as e:
+        print(f"[media] sound extract failed for {src_rel}: {e}")
     measure_loudness(src, p.cache_dir, "auto")    # + one-sided detection
     if p.audio.polish and info.has_audio:
         voice_filters(src, p.cache_dir, "auto", p.audio.denoise)   # loudness after the voice polish
@@ -359,7 +363,63 @@ def prepare_polish(p: Project, src_rel: str) -> None:
 
 def media_status(p: Project, src_rel: str) -> dict:
     return {"proxy": proxy_path(p, src_rel).exists(), "thumb": thumb_path(p, src_rel).exists(),
-            "track": track_path(p, src_rel).exists()}
+            "track": track_path(p, src_rel).exists(), "audio": audio_path(p, src_rel).exists()}
+
+
+# --------------------------------------------------------------------------- the sound alone
+_audio_inflight: set = set()
+
+
+def audio_path(p: Project, src_rel: str) -> Path:
+    return p.cache_dir / (Path(src_rel).name + ".audio.m4a")
+
+
+def make_audio(p: Project, src_rel: str) -> Path | None:
+    """The clip's sound alone, as a small AAC file with its index up front (`<name>.audio.m4a`; the sound copied when
+    it is AAC already, otherwise encoded): what the live player plays for a clip's sound unlinked from its picture.
+    Those layers used to play the clip itself — a 9-minute take is an 848 MB video file, and every piece of its sound
+    under the camera's picture was another <audio> element pulling at it (2026-12-07); the sound alone is 11 MB."""
+    src = p.resolve(src_rel)
+    out = audio_path(p, src_rel)
+    try:
+        if out.exists() and out.stat().st_mtime >= src.stat().st_mtime and out.stat().st_size > 0:
+            return out
+    except OSError:
+        return None
+    info = probe(src, p.cache_dir)
+    if not info.has_audio:
+        return None
+    p.cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f"{out.name}.{threading.get_ident()}.tmp.m4a")
+    head = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-vn", "-map", f"0:a:{info.audio_index}"]
+    r = subprocess.run(_nice(head + ["-c:a", "copy", "-movflags", "+faststart", str(tmp)]), capture_output=True, text=True)
+    if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:          # not AAC (a camera's PCM, Opus in a webm…)
+        tmp.unlink(missing_ok=True)
+        r = subprocess.run(_nice(head + ["-c:a", "aac", "-b:a", "160k", "-ac", "2", "-movflags", "+faststart", str(tmp)]), capture_output=True, text=True)
+    if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"sound extract failed: {r.stderr[-300:]}")
+    tmp.replace(out)
+    return out
+
+
+def audio_async(p: Project, src_rel: str) -> None:
+    """Make the clip's sound-alone file in the background (once)."""
+    key = (str(p.folder), src_rel)
+    with _prep_lock:
+        if key in _audio_inflight:
+            return
+        _audio_inflight.add(key)
+
+    def work():
+        try:
+            make_audio(p, src_rel)
+        except Exception as e:
+            print(f"[media] sound extract failed for {src_rel}: {e}")
+        finally:
+            with _prep_lock:
+                _audio_inflight.discard(key)
+    _pool.submit(work)
 
 
 # --------------------------------------------------------------------------- thumbnail track
@@ -961,8 +1021,8 @@ def waveform(p: Project, src_rel: str, start: float = 0.0, end: float | None = N
     """Transparent PNG of the audio envelope between start and end (seconds)."""
     import hashlib
     src = p.resolve(src_rel)
-    pr = proxy_path(p, src_rel)
-    use = pr if pr.exists() else src
+    pr, au = proxy_path(p, src_rel), audio_path(p, src_rel)
+    use = au if au.exists() else pr if pr.exists() else src
     info = probe(src, p.cache_dir)
     end = info.duration if end is None else min(end, info.duration)
     start = max(0.0, min(start, end))
@@ -978,7 +1038,7 @@ def waveform(p: Project, src_rel: str, start: float = 0.0, end: float | None = N
         return out
     fc = f"aformat=channel_layouts=mono,showwavespic=s={width}x{height}:colors=#{color}:scale=sqrt:filter=peak"
     r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}",
-                        "-i", str(use), "-vn", "-filter_complex", f"[0:a:{0 if use == pr else info.audio_index}]{fc}",
+                        "-i", str(use), "-vn", "-filter_complex", f"[0:a:{0 if use in (pr, au) else info.audio_index}]{fc}",
                         "-frames:v", "1", str(out)], capture_output=True, text=True)
     if r.returncode != 0 or not out.exists():
         from PIL import Image

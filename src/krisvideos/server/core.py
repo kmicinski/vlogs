@@ -404,7 +404,12 @@ def project_json(p: Project) -> dict:
         if v.kind == "clip":
             vd.update({"from": v.from_seg, "from_present": any(s.id == v.from_seg for s in p.timeline)})
             st = media.media_status(p, v.file)
-            vd["url"] = proxy_url(p, Path(v.file).name) if st["proxy"] else (media_url(p, v.file) if media.browser_playable(vinfo) else None)
+            if st["audio"]:                      # the sound alone (small, index first); the clip or its proxy until it exists
+                vd["url"] = media_url(p, f"cache/{Path(v.file).name}.audio.m4a")
+            else:
+                if vinfo:
+                    media.audio_async(p, v.file)
+                vd["url"] = proxy_url(p, Path(v.file).name) if st["proxy"] else (media_url(p, v.file) if media.browser_playable(vinfo) else None)
         vd["one_sided"] = media.one_sided(f, p.cache_dir) if vinfo else None
         vd["channel_effective"] = media.effective_channel(f, p.cache_dir, v.channel, compute=False) if vinfo else "stereo"
         vd["lufs"] = media.cached_loudness(f, p.cache_dir, v.channel) if vinfo else None

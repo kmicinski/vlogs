@@ -29,10 +29,24 @@ try:
     assert i10.pix_fmt == "yuv422p10le" and not media.browser_playable(i10) and media.needs_proxy(i10)
     assert json.loads((p.cache_dir / "ten.mp4.probe.json").read_text())["v"] == 2
     media.make_proxy(p, ten_rel); assert media.proxy_path(p, ten_rel).exists(), "a 10-bit 4:2:2 file gets a proxy"
+    # --- the sound alone: copied when AAC, encoded otherwise; the waveform reads it
+    aac = W / "aac.mp4"; pcm = W / "pcm.mov"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "3",
+                    "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", str(aac)], check=True)
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "3",
+                    "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le", "-shortest", str(pcm)], check=True)
+    for f in (aac, pcm):
+        r = media.import_file(p, f); out = media.make_audio(p, r); i = probe(out)
+        print("sound alone:", out.name, i.codec or "?", "audio", i.has_audio, "video", i.has_video, round(i.duration, 2), "s")
+        assert out.exists() and i.has_audio and not i.has_video and abs(i.duration - 3) < 0.2
+        assert media.audio_path(p, r) == out and media.media_status(p, r)["audio"]
+        w = media.waveform(p, r, 0, 3, width=200, height=20); assert w.exists()
+    assert media.make_audio(p, ten_rel) is None, "no sound → no file"
 
     def reds(strip_path, n):
         im = Image.open(strip_path).convert("RGB"); fw = im.width // n
-        return [sum(im.crop((i * fw, 0, (i + 1) * fw, im.height)).convert("L").getdata()) / (fw * im.height) for i in range(n)]
+        from PIL import ImageStat
+        return [ImageStat.Stat(im.crop((i * fw, 0, (i + 1) * fw, im.height)).getchannel("R")).mean[0] for i in range(n)]
     def check(path, n, start, end, tol, label):
         got = reds(path, n); dur = end - start
         want = [255 * (start + (i + 0.5) * dur / n) / 60 for i in range(n)]
