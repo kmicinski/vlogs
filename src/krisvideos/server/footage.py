@@ -9,7 +9,7 @@ import time
 from fastapi import File, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 
-from .. import ai, chrono, media, pairing
+from .. import ai, chrono, media, pairing, render
 from ..probe import is_video, probe
 from ..project import Project
 from ..timeutil import parse_time
@@ -200,12 +200,18 @@ def day_candidates(p: Project, day: dt.date) -> dict:
                           "used_in": sorted({n for k in chrono.clip_keys(f.name, f.stat().st_size, known.get("immich")) for n in used.get(k, [])})})
     found, live_takes = pairs_read(p), set(pairing.takes(p, ""))
     mates: dict[str, set[str]] = {}            # a camera's picture over a take's own sound: each side names the other
-    for s in p.timeline:
-        if s.kind == "clip" and s.src and s.src not in pip_only:
-            for v in p.voiceovers:
-                if v.kind == "clip" and v.from_seg == s.id and v.file != s.src:
-                    mates.setdefault(s.src, set()).add(v.file)
-                    mates.setdefault(v.file, set()).add(s.src)
+    try:                                       # (by where the sound lies, not `from`: the clip it came from is split and renamed by edits)
+        placed = [q for q in render.compute_layout(p).placed if q.seg.kind == "clip" and q.seg.src and q.seg.src not in pip_only]
+    except Exception:
+        placed = []
+    for v in p.voiceovers:
+        if v.kind != "clip":
+            continue
+        length = ((v.src_out - v.src_in) / (v.speed or 1.0)) if v.src_out is not None else 0.5
+        for q in placed:
+            if q.seg.src != v.file and q.start < v.at + length - 1e-3 and q.end > v.at + 1e-3:
+                mates.setdefault(q.seg.src, set()).add(v.file)
+                mates.setdefault(v.file, set()).add(q.seg.src)
     for it in items:
         it["on_timeline"] = bool(it["rel"] and it["rel"] in on_tl)
         it["downloaded"] = bool(it["rel"])
