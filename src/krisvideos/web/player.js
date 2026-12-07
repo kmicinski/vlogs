@@ -5,11 +5,25 @@
 const AUD = (() => {
   let music = null, vos = [], stings = [];
   function reset() { if (music) { music.pause(); music.remove(); music = null; } vos.forEach(v => { v.el.pause(); v.el.remove(); }); vos = []; stings.forEach(x => { x.el.pause(); x.el.remove(); }); stings = []; }
+  // Every edit brings a new project: the <audio> elements are kept for the files still in it (keyed by url) instead of
+  // being torn down and made again — each remake restarted the browser's fetch of every layer's file, and an unlinked
+  // camera take's sound is the take itself (hundreds of MB), so every move of a block hit the disk and the network again.
   function projectChanged() {
-    reset();
-    if (P.music && P.music.file) { music = document.createElement('audio'); music.src = `/api/projects/${P.name}/music`; music.loop = true; music.preload = 'auto'; document.body.appendChild(music); }
-    for (const v of P.voiceovers || []) { if (!v.url) continue; const el = document.createElement('audio'); el.src = v.url; el.preload = 'auto'; document.body.appendChild(el); vos.push({ v, el }); }
-    for (const m of P.stings || []) { if (!m.url || m.at == null) continue; const el = document.createElement('audio'); el.src = m.url; el.preload = 'auto'; el.loop = !!m.loop; document.body.appendChild(el); stings.push({ m, el }); }
+    const pool = new Map();
+    if (music) pool.set(music.dataset.url, music);
+    for (const x of vos) pool.set(x.el.dataset.url, x.el);
+    for (const x of stings) pool.set(x.el.dataset.url, x.el);
+    const take = (url, loop) => {
+      let el = pool.get(url); pool.delete(url);
+      if (!el) { el = document.createElement('audio'); el.dataset.url = url; el.src = url; el.preload = 'auto'; document.body.appendChild(el); }
+      else el.pause();
+      el.loop = !!loop; return el;
+    };
+    music = null; vos = []; stings = [];
+    if (P.music && P.music.file) music = take(`/api/projects/${P.name}/music`, true);
+    for (const v of P.voiceovers || []) { if (!v.url) continue; vos.push({ v, el: take(v.url, false) }); }
+    for (const m of P.stings || []) { if (!m.url || m.at == null) continue; stings.push({ m, el: take(m.url, m.loop) }); }
+    for (const el of pool.values()) { el.pause(); el.remove(); }     // files no longer in the vlog
   }
   // fade envelope of a sting at timeline time t (0..1)
   function stingEnv(m, t) {
