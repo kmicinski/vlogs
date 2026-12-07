@@ -493,6 +493,8 @@ body.pk-on { overflow: hidden; }
 .pk-tags b.t-used { background: rgba(255,159,10,.9); color: #2b1800; }
 .pk-tags b.t-ai { background: rgba(191,90,242,.85); color: #fff; }
 .pk-tags b.t-warn { background: rgba(255,69,58,.85); color: #fff; }
+.pk-tags b.t-pair { background: rgba(10,132,255,.9); color: #fff; }
+.pk-go.pk-pair { margin-right: 8px; }
 .pk-foot { display: flex; align-items: center; gap: 16px; padding: 12px 22px; border-top: 1px solid var(--pk-line); background: rgba(10,10,12,.7); backdrop-filter: blur(14px); }
 .pk-stat { font-size: 13px; color: var(--pk-dim); font-variant-numeric: tabular-nums; }
 .pk-stat b { color: #fff; }

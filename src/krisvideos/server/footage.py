@@ -9,12 +9,12 @@ import time
 from fastapi import File, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 
-from .. import ai, chrono, media
+from .. import ai, chrono, media, pairing
 from ..probe import is_video, probe
 from ..project import Project
 from ..timeutil import parse_time
 from .core import (
-    _eta_text, _run_job, app, autocut_added, cfg, chrono_at, commit, immich, Job, JOBS, load, media_url, project_json, proxy_url, start_render,
+    _eta_text, _run_job, app, autocut_added, cfg, chrono_at, commit, immich, Job, JOBS, load, media_url, pairs_read, project_json, proxy_url, start_render,
 )
 
 
@@ -145,8 +145,9 @@ def _dur(v) -> float:
 
 def day_candidates(p: Project, day: dt.date) -> dict:
     """Every clip that could go in this vlog: the day's Immich videos and the files already in the
-    vlog, each with its shot time (chrono.shot_at), the other vlogs that used it, and whether it is on
-    the timeline. Sorted by when it was shot."""
+    vlog, each with its shot time (chrono.shot_at), the other vlogs that used it, whether it is on
+    the timeline, and whether it is a camera's own recording of takes made here (`pair`: found by
+    pairing.py, offered; `paired`: its picture already stands in for a take). Sorted by when it was shot."""
     used = chrono.used_index(cfg.vlogs_path, exclude=p.name)
     srcs = chrono.read_sources(p.folder)
     on_tl = {s.src for s in p.timeline if s.kind == "clip"} | {b.file for b in p.videos}     # (a clip over the video counts)
@@ -197,9 +198,16 @@ def day_candidates(p: Project, day: dt.date) -> dict:
                           "thumb_url": media_url(p, f"cache/{f.name}.thumb.jpg") if st["thumb"] else None,
                           "preview_url": proxy_url(p, f.name) if st["proxy"] else media_url(p, rel),
                           "used_in": sorted({n for k in chrono.clip_keys(f.name, f.stat().st_size, known.get("immich")) for n in used.get(k, [])})})
+    found, live_takes = pairs_read(p), set(pairing.takes(p, ""))
+    stood_in = {s.src for s in p.timeline if s.kind == "clip" and s.src and s.src not in pip_only
+                and any(v.kind == "clip" and v.from_seg == s.id for v in p.voiceovers)}      # a camera's picture over a take's own sound
     for it in items:
         it["on_timeline"] = bool(it["rel"] and it["rel"] in on_tl)
         it["downloaded"] = bool(it["rel"])
+        ms = [m for m in (found.get(it["rel"]) or []) if m.get("ref") in live_takes] if it["rel"] else []
+        it["pair"] = {"takes": len(ms), "blips": sum(1 for m in ms if m.get("how") == "blip"),
+                      "seconds": round(sum(m.get("common") or 0 for m in ms), 1)} if ms else None
+        it["paired"] = bool(it["rel"] and it["rel"] in stood_in)
         t = chrono.utc_dt(it["shot"]) if it.get("shot") else None
         it["local"] = t.astimezone(zone).isoformat(timespec="seconds")[:19] if t else None
         a = ai.load(p.cache_dir, p.resolve(it["rel"])) if it["rel"] else None

@@ -213,7 +213,13 @@ response `blip: {code, heard}`). `pairing.find` reads the camera's blips first (
 `match(hint=lag, rate_hint=(cam span / take span))` (`how: "blip"`, score 1) — the exact step still refines to the sample,
 the blip rate is used when the take is too short to measure drift from its sound; the loudness search stays the
 fallback (`how: "sound"`). `pairs_json` carries `blips`, the bar says "by their sync blip"; `vlog blip FILE…` lists what a
-file heard; `vlog pair` prints "its sync blip". Not done: the voice recorder's takes (narrate.js) play no blip. Tests:
+file heard; `vlog pair` prints "its sync blip". The picker (`day_candidates`) marks each file: `pair` = {takes, blips, seconds}
+when `cache/pairs.json` says it recorded takes still in use (card tag "⟷ recorded a take · blip", the *Camera takes* filter,
+the lightbox button "Use its picture…" → `pkPairLb` → `POST /pair`, then the day is read again), `paired` = its picture
+already stands in for a take (a timeline clip of it whose sound is a kind-clip layer `from_seg` it: tag "⟷ your picture").
+Reading was fixed the same day against the Sony's file (a room's hum on 600 Hz made the first marker look long: the symbol
+clock is the change to the second marker; the silence gate is 2 % of the file's median level, not 4×; a symbol is judged
+among the symbol tones only). Not done: the voice recorder's takes (narrate.js) play no blip. Tests:
 `dev/blip_check.py` (synthetic, no server) and `dev/blip_e2e.py` (through the record routes, import and pair; needs a
 sandbox `KRISVIDEOS_CONFIG_DIR`).
 

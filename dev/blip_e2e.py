@@ -72,6 +72,10 @@ try:
     f = api("GET", f"/api/projects/{NAME}/pair?src={P['pairs'][0]['src']}")
     m = f["matches"][0]; print("match:", m)
     assert m["how"] == "blip" and abs(m["lag"] - LEAD) < 0.004 and abs(m["rate"] - 1.0) < 2e-5, m
+    day = api("GET", f"/api/projects/{NAME}/day?date={time.strftime('%Y-%m-%d')}")
+    cam_item = [it for it in day["items"] if it.get("rel") == P["pairs"][0]["src"]]
+    print("picker item:", [(it["filename"], it["pair"], it["paired"]) for it in cam_item])
+    assert cam_item and cam_item[0]["pair"] == {"takes": 1, "blips": 1, "seconds": 12.0} and not cam_item[0]["paired"], cam_item
     before = [s for s in P["timeline"] if s["id"] == fin["id"]][0]
     P2 = api("POST", f"/api/projects/{NAME}/pair", {"src": P["pairs"][0]["src"]})
     after = [s for s in P2["timeline"] if s["id"] == fin["id"]][0]
@@ -79,6 +83,9 @@ try:
     assert after["clip"].endswith("CAM_0007.mp4") and abs(after["in"] - (before["in"] + LEAD)) < 0.004 and abs(after["out"] - (before["out"] + LEAD)) < 0.004 and after["mute"], (before, after)
     assert not any(s["kind"] == "clip" and s["clip"].endswith("CAM_0007.mp4") and s["in"] == 0 for s in P2["timeline"]), "the import's whole-file clip should be gone"
     assert any(v.get("kind") == "clip" for v in P2["voiceovers"]), "the take's own sound should be on A2"
+    day = api("GET", f"/api/projects/{NAME}/day?date={time.strftime('%Y-%m-%d')}")
+    cam_item = [it for it in day["items"] if it.get("rel") == P["pairs"][0]["src"]]
+    assert cam_item and cam_item[0]["paired"] and not cam_item[0]["pair"], cam_item
 finally:
     srv.terminate(); srv.wait(timeout=10)
 main(["blip", str(M / "CAM_0007.mp4"), str(M / "take.mp4")])

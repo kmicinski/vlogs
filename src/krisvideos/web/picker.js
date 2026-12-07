@@ -46,6 +46,7 @@ const PK_FILTERS = {
   picked: (it, d) => d.picked.has(it.key),
   unpicked: (it, d) => !d.picked.has(it.key),
   used: it => it.used_in.length > 0,
+  camera: it => !!it.pair || it.paired,       // a camera's own recording of takes made in the app (pairing.py)
 };
 const pkWeek = () => PK.mode === 'week';
 const pkEntry = u => PK.byU.get(u);
@@ -93,7 +94,7 @@ function pkShell() {
     <div class="pk-seg pk-mode" id="pkMode" title="One day or the whole week  W"><button data-m="day">Day</button><button data-m="week">Week</button></div>
     <div class="pk-strip" id="pkStrip"></div>
     <div class="pk-seg" id="pkFilters">
-      <button data-f="all">All</button><button data-f="picked">Picked</button><button data-f="unpicked">Not picked</button><button data-f="used">Used before</button>
+      <button data-f="all">All</button><button data-f="picked">Picked</button><button data-f="unpicked">Not picked</button><button data-f="used">Used before</button><button data-f="camera" title="Files from a camera that recorded takes you made in the app (found by the sync blip or their sound)">Camera takes</button>
     </div>
     <span class="spacer"></span>
     <button class="pk-btn" id="pkAll" title="Pick every clip no earlier vlog used">Pick all new <kbd>A</kbd></button>
@@ -111,7 +112,7 @@ function pkShell() {
   </footer>
   <div class="pk-lb hidden" id="pkLb"><div class="pk-lbin"><video id="pkLbV" controls playsinline></video>
     <div class="pk-lbbar"><div class="pk-lbinfo" id="pkLbInfo"></div><span class="spacer"></span>
-      <span class="pk-keys">← → previous / next · X pick · Esc back</span><button class="pk-go" id="pkLbPick"></button></div></div></div>
+      <span class="pk-keys">← → previous / next · X pick · Esc back</span><button class="pk-go pk-pair hidden" id="pkLbPair" title="Put this camera's picture in place of the webcam's for the takes it recorded, lined up by the sync blip (or the sound); your microphone's sound stays"></button><button class="pk-go" id="pkLbPick"></button></div></div></div>
   <div class="fp hidden" id="pkFp"></div>
 </div>`;
 }
@@ -126,6 +127,7 @@ function pkWire() {
   $('#pkGo').onclick = pkApply;
   $('#pkFpGo').onclick = fpOpen;
   $('#pkLbPick').onclick = () => { if (PK.lb != null) { pkToggle(PK.lb); pkLbShow(PK.lb); } };
+  $('#pkLbPair').onclick = () => pkPairLb();
   $$('#pkFilters button').forEach(b => b.onclick = () => { PK.filter = b.dataset.f; pkRender(); });
   $$('#pkMode button').forEach(b => b.onclick = () => pkSetMode(b.dataset.m));
   $('#pkLb').onclick = e => { if (e.target.id === 'pkLb') pkLbClose(); };
@@ -251,6 +253,8 @@ function pkCard(e) {
   else if (it.ai_state === 'running' || it.ai_state === 'queued') tags.push('<b class="t-ai">looking…</b>');
   if (it.device && !/^apple/i.test(it.device)) tags.push(`<b title="Camera">${esc(it.device)}</b>`);
   if (it.how === 'file') tags.push('<b class="t-warn" title="Time from the file date: may be off">time?</b>');
+  if (it.paired) tags.push('<b class="t-pair" title="This camera\'s picture stands in for a take you made in the app; the sound is still your microphone\'s">⟷ your picture</b>');
+  else if (it.pair) tags.push(`<b class="t-pair" title="This file also recorded ${it.pair.takes === 1 ? 'a take' : it.pair.takes + ' takes'} you made in the app (${pkLong(it.pair.seconds)})${it.pair.blips ? ', found by the sync blip' : ', found by its sound'}. Enter, then “Use its picture”.">⟷ recorded ${it.pair.takes === 1 ? 'a take' : it.pair.takes + ' takes'}${it.pair.blips ? ' · blip' : ''}</b>`);
   const thumb = it.thumb_url ? `<img src="${it.thumb_url}" loading="lazy" draggable="false" alt="">` : '<div class="pk-nothumb">no preview</div>';
   return `<div class="pk-card${it.duration < 1 ? ' tiny' : ''}" data-u="${esc(e.u)}" title="${esc(it.filename)}${it.device ? ' · ' + esc(it.device) : ''}">
     <div class="pk-media">${thumb}<i class="pk-scrub"></i></div>
@@ -357,7 +361,20 @@ function pkLbShow(u) {
   const on = e.d.picked.has(it.key);
   $('#pkLbInfo').innerHTML = `<b>${pkWeek() ? esc(pkShort(e.date)) + ' · ' : ''}${pkTime(it.local)}</b> · ${pkDur(it.duration)} · ${esc(it.filename)}${it.used_in.length ? ` · <span class="pk-minus">used ${esc(it.used_in.map(pkVlogName).join(', '))}</span>` : ''}`;
   const b = $('#pkLbPick'); b.classList.toggle('on', on); b.innerHTML = on ? '✓ Picked <kbd>X</kbd>' : '+ Pick <kbd>X</kbd>';
+  const pb = $('#pkLbPair'); pb.classList.toggle('hidden', !it.pair);
+  if (it.pair) pb.textContent = `⟷ Use its picture for ${it.pair.takes === 1 ? 'the take' : it.pair.takes + ' takes'} it recorded`;
   pkPaint(); pkFoot();
+}
+// The camera's file stands in for the takes it recorded (POST /pair, one undo step), then the day is read again
+async function pkPairLb() {
+  const e = pkEntry(PK.lb); if (!e || !e.it.pair || !e.it.rel) return;
+  const pb = $('#pkLbPair'); pb.disabled = true; pb.textContent = 'Lining up…';
+  try {
+    const p = await api('POST', `/api/projects/${P.name}/pair`, { src: e.it.rel });
+    setProject(p); toast(`Your picture now comes from ${e.it.filename}, lined up ${e.it.pair.blips ? 'by its sync blip' : 'by its sound'}; the sound is still your microphone's · ⌘Z undoes`);
+    await pkReload(); if (PK.lb) pkLbShow(PK.lb);
+  } catch (err) { toast('Could not pair it: ' + err.message, true); }
+  finally { pb.disabled = false; }
 }
 function pkLbClose() { const v = $('#pkLbV'); v.pause(); v.removeAttribute('src'); v.dataset.k = ''; v.load(); $('#pkLb').classList.add('hidden'); PK.lb = null; pkFocusInView(); }
 function pkLbStep(dir) { const vis = pkVisible().map(v => v.u), j = vis.indexOf(PK.lb) + dir; if (j >= 0 && j < vis.length) pkLbShow(vis[j]); }
