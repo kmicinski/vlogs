@@ -23,7 +23,7 @@ from .cli import new_project as make_project, masthead_rel, move_project, sting_
 from .edits import title_at
 from .config import Config, clean_lenses, lens_for
 from .probe import is_video, probe
-from .project import CHANNELS, CREDIT_POSITIONS, Overlay, Pip, Project, Segment, Voiceover, box4, lens_value, polish_value
+from .project import CHANNELS, CREDIT_POSITIONS, Overlay, Pip, Project, Segment, Voiceover, box4, lens_value, polish_value, rotate_value
 from .timeutil import parse_time
 
 WEB = Path(__file__).parent / "web"
@@ -374,6 +374,7 @@ def create_app(cfg: Config) -> FastAPI:
                 d["box"] = list(s.box) if s.box else None
                 d["pip"] = pip_json(p, s.pip) if s.pip else None
                 d["cam"] = s.cam
+                d["rotate"] = s.rotate                 # extra clockwise turn (0 | 90 | 180 | 270)
                 # lens: the clip's own setting (null = the camera's configured one); lens_effective: what the export applies
                 d["lens"] = "off" if s.lens == "off" else ({"k1": s.lens[0], "k2": s.lens[1]} if isinstance(s.lens, tuple) else None)
                 k = render.lens_params(s.lens, s.cam, cfg.lenses)
@@ -497,10 +498,11 @@ def create_app(cfg: Config) -> FastAPI:
         return FileResponse(f, headers={"Accept-Ranges": "bytes", "Cache-Control": "no-cache"})
 
     @app.get("/api/projects/{name}/strip")
-    def filmstrip(name: str, src: str, n: int = 8, start: float = 0.0, end: float | None = None, h: int = 72):
+    def filmstrip(name: str, src: str, n: int = 8, start: float = 0.0, end: float | None = None, h: int = 72, rot: int = 0):
         """A horizontal strip of n frames from src between start and end (source seconds)."""
         p = load(name)
-        f = media.filmstrip(p, src, n=max(1, min(n, 60)), start=start, end=end, height=h)
+        f = media.filmstrip(p, src, n=max(1, min(n, 60)), start=start, end=end, height=h,
+                            rotate=rot if rot in (90, 180, 270) else 0)
         return FileResponse(f, headers={"Cache-Control": "max-age=3600"})
 
     @app.get("/api/projects/{name}/music")
@@ -822,6 +824,11 @@ def create_app(cfg: Config) -> FastAPI:
                     raise HTTPException(400, str(e))
             elif k == "cam":
                 s.cam = str(v or "")
+            elif k == "rotate":                  # 0 | 90 | 180 | 270 clockwise (any multiple of 90 wraps)
+                try:
+                    s.rotate = rotate_value(v)
+                except ValueError as e:
+                    raise HTTPException(400, str(e))
             elif k == "box":
                 s.box = box4(v) if v else None
             elif k == "pip":
@@ -887,12 +894,16 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.post("/api/projects/{name}/segments/patch")
     def patch_segments(name: str, body: dict):
-        """The same patch on several segments (a multi-selection), one undo step: {ids, patch}."""
+        """The same patch on several segments (a multi-selection), one undo step: {ids, patch}; or a patch of its
+        own for each: {patches: {id: patch}} (several clips turned to different angles)."""
         p = load(name)
         ids = set(body.get("ids") or [])
+        per = body.get("patches") or {}
         for s in p.timeline:
             if s.id in ids:
                 apply_patch(p, s, dict(body.get("patch") or {}))
+            if s.id in per:
+                apply_patch(p, s, dict(per[s.id] or {}))
         commit(p)
         return project_json(p)
 

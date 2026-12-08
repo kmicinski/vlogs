@@ -221,6 +221,7 @@ def swap_pip(seg: Segment) -> None:
     seg.channel = "auto"                  # the audio now comes from the other file
     seg.cam, pip.cam = pip.cam, seg.cam   # the lens correction follows the camera's picture
     seg.lens = None
+    seg.rotate = 0                        # the turn belonged to the picture that is now the inset
 
 
 def insert_pip(p: Project, t: float, src: str, in_: float = 0.0, out: float | None = None, speed: float = 1.0,

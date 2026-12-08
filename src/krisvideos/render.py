@@ -97,6 +97,14 @@ def probe_project(p: Project) -> dict[str, MediaInfo]:
     return infos
 
 
+ROTATE_FILTER = {90: "transpose=1", 180: "hflip,vflip", 270: "transpose=2"}     # Segment.rotate (clockwise) → ffmpeg
+
+
+def turned(info: MediaInfo, rotate: int) -> tuple[int, int]:
+    """The clip's picture size (w, h) after its `rotate` turn: a quarter turn swaps the sides."""
+    return (info.height, info.width) if rotate % 180 else (info.width, info.height)
+
+
 def pick_orientation(p: Project, infos: dict[str, MediaInfo]) -> str:
     if p.output.orientation != "auto":
         return p.output.orientation
@@ -107,7 +115,7 @@ def pick_orientation(p: Project, infos: dict[str, MediaInfo]) -> str:
         if s.kind == "clip" and s.src in infos:
             info = infos[s.src]
             dur = (info.duration if s.out is None else s.out) - s.in_
-            votes["cover" if (s.fit == "cover" or s.box) else "contain"][0 if info.portrait else 1] += max(0.0, dur)
+            votes["cover" if (s.fit == "cover" or s.box) else "contain"][0 if (lambda wh: wh[1] > wh[0])(turned(info, s.rotate)) else 1] += max(0.0, dur)
     por, land = votes["contain"] if sum(votes["contain"]) > 0 else votes["cover"]
     if por == 0 and land == 0:
         return "landscape"
@@ -578,7 +586,9 @@ def build_plan(p: Project, mode: str = "final", hdr_mode: str = "vt", infos=None
                 vchain.append(f"fps={FPS}")
             # the picture fills the frame, or the box it was given (screen + camera layouts)
             bx, by, bw, bh = region(s.box, W, H)
-            fw, fh = _fit(info.width, info.height, bw, bh)
+            if s.rotate in ROTATE_FILTER:        # a clip shot sideways: turned first, so everything after sees it upright
+                vchain.append(ROTATE_FILTER[s.rotate])
+            fw, fh = _fit(*turned(info, s.rotate), bw, bh)
             # wide-angle webcam: straighten the barrel distortion at the source resolution, before scaling
             # (an HDR source goes through the tone-map first: lenscorrection is 8-bit only)
             lens = lens_filter(lens_params(s.lens, s.cam, lenses))

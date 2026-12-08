@@ -13,7 +13,7 @@
     vlog caption PROJECT SEG "Text"          lower-third over a segment (SEG = id like s3, or index)
     vlog trim PROJECT SEG --in 0:03 --out 0:14
     vlog calibrate "Anker PowerConf" photo1.jpg photo2.jpg ...   find the lens correction for a camera from photos of the printed checkerboard (vlog calibrate --pattern board.png prints it)
-    vlog set PROJECT SEG key=value ...       e.g. mute=true speed=1.5 transition=fade lens=-0.12,0.02|off (speed: any number, 60 = a minute per second)
+    vlog set PROJECT SEG key=value ...       e.g. mute=true speed=1.5 transition=fade lens=-0.12,0.02|off rotate=90 (speed: any number, 60 = a minute per second)
     vlog rm PROJECT SEG                      remove a segment
     vlog group PROJECT s3 s4 s5              select/move/delete these together in the GUI (vlog ungroup PROJECT s3)
     vlog unlink PROJECT s3                   the clip's sound becomes its own audio layer (vlog link PROJECT v2 puts it back)
@@ -364,6 +364,12 @@ def cmd_set(cfg, a):
                 v = lens_value(v)
             except ValueError as e:
                 sys.exit(str(e))
+        elif k == "rotate":         # rotate=90|180|270|0: turn a clip shot sideways (clockwise)
+            from .project import rotate_value
+            try:
+                v = rotate_value(v)
+            except ValueError as e:
+                sys.exit(str(e))
         elif isinstance(cur, float):
             v = float(v)
         setattr(s, k, v)
@@ -700,6 +706,8 @@ def cmd_show(cfg, a):
                 desc += "  (sound unlinked)"
             if s.cam:
                 desc += f"  cam={s.cam!r}"
+            if s.rotate:
+                desc += f"  rotate={s.rotate}"
             lk = render.lens_params(s.lens, s.cam, cfg.lenses)
             if s.lens == "off":
                 desc += "  lens=off"

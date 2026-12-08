@@ -228,6 +228,27 @@ k1 ≈ -0.206, lines 0.56 → 0.035 px; ffmpeg with the fit → 0.02 px. When Kr
 fix the fisheye" → calibrate (or set the camera's entry, k1 ≈ -0.1 … -0.2 for a 110° webcam, k2 small); "leave this
 clip as shot" → `lens=off`.
 
+Turning a clip (2026-12-08): `Segment.rotate` (0 | 90 | 180 | 270, clockwise, on top of the file's own rotation tag;
+`project.rotate_value` wraps any multiple of 90) for a clip shot sideways. `render.ROTATE_FILTER` (`transpose=1` /
+`hflip,vflip` / `transpose=2`) goes in the clip's `vchain` right after the grid/speed and before lens, tone-map and
+scale, and `render.turned(info, rotate)` gives the size everything after it fits (also the orientation vote in
+`pick_orientation`: turning a clip can flip an `auto` canvas). `media.filmstrip(..., rotate=)` / `GET /strip?rot=` turn
+the timeline thumbnails. `PATCH segments/{id} {rotate}`; `POST segments/patch` also takes `{patches: {id: patch}}`
+(a patch of its own per segment, one undo step). CLI `vlog set PROJ s3 rotate=90`; `vlog show` prints `rotate=90`.
+GUI: **R** turns the selected clips (else the clip under the playhead) a quarter turn, ⇧R records (R used to);
+`rotateClips` changes `s.rotate` locally and re-styles the `<video>` at once (`rotStyle`, after `mainBoxStyle`: sides
+swapped in % of the canvas + `rotate()`, `dataset.rot`; the lens twin copies the transform and sizes itself from
+offsetWidth/Height), and `rotFlush` saves behind it, one request at a time with the latest angles (`ROT.pending` /
+`ROT.sent`, re-applied by `setProject` so a poll or an older response never turns the picture back). Inspector row
+*Turn*. The inset (`Pip`) has no turn of its own; `swap_pip` resets it. When Kris says "this clip is sideways /
+upside down" → `vlog set PROJ sN rotate=90|270|180`.
+
+The playhead follows its frame (2026-12-08): `setProject` notes what is under `T` before replacing the project
+(`playheadAnchor`: segment id + the clip's own source time) and finds it again after (`playheadFrom`: the same piece,
+else another piece of that file showing the moment — a split-off tail has a new id —, else the nearest edge of what
+is left, else where what followed now starts), so a cut, delete, trim, move or undo never leaves the playhead that
+many seconds further on in the vlog. Callers that seek on purpose after `setProject` still win.
+
 Selection, groups, unlinked sound (GUI `SELS` set + primary `sel`/`selVo`; `select(id, {toggle, range})`,
 `selectVo`, `selectAll`, `paintSelection`): click = the clip and its group, ⌘-click toggles, ⇧-click = the range of
 timeline indices from the last clicked (`selAnchor`); `renderMultiInspector` for >1 selected (Group ⌘G / Ungroup ⇧⌘G

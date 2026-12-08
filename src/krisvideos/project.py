@@ -240,6 +240,20 @@ class Pip:
         return d
 
 
+def rotate_value(v) -> int:
+    """A clip's extra turn, clockwise, on top of whatever the file's own rotation tag says: 0, 90, 180 or 270
+    (any multiple of 90 is wrapped into that range; ""/None = 0)."""
+    if v in (None, "", False):
+        return 0
+    try:
+        deg = float(v)
+    except (TypeError, ValueError):
+        raise ValueError(f"rotate must be 0, 90, 180 or 270 (got {v!r})")
+    if abs(deg / 90.0 - round(deg / 90.0)) > 1e-6:
+        raise ValueError(f"rotate must be a multiple of 90 (got {v!r})")
+    return int(round(deg / 90.0)) * 90 % 360
+
+
 def lens_value(v) -> "tuple[float, float] | str | None":
     """A clip's lens setting: None = the camera's configured correction, "off" = none, (k1, k2) = its own.
     Accepts {k1, k2}, [k1, k2], "k1,k2", "off"/"none", ""/None/"auto"."""
@@ -351,6 +365,7 @@ class Segment:
     pip: Pip | None = None          # a second picture in a box over this one (camera over a screen recording)
     cam: str = ""                   # the camera this take was recorded with (browser device label), like a mic name
     lens: tuple | str | None = None # barrel-distortion fix: None = config `lenses` entry for `cam`, "off", or (k1, k2)
+    rotate: int = 0                 # extra clockwise turn of the picture: 0 | 90 | 180 | 270 (a clip shot sideways)
     # title fields
     text: str = ""
     subtitle: str = ""
@@ -388,6 +403,10 @@ class Segment:
             seg.pip = Pip.from_dict(d["pip"]) if isinstance(d.get("pip"), dict) and (d["pip"].get("clip") or d["pip"].get("src")) else None
             seg.cam = str(d.get("cam") or "")
             seg.lens = lens_value(d.get("lens"))
+            try:
+                seg.rotate = rotate_value(d.get("rotate"))
+            except ValueError:
+                seg.rotate = 0
         elif "title" in d or "image" in d:
             seg = cls(kind="title", text=str(d.get("title") or ""))
             seg.subtitle = str(d.get("subtitle") or "")
@@ -446,6 +465,8 @@ class Segment:
                 d["lens"] = "off"
             elif isinstance(self.lens, tuple):
                 d["lens"] = {"k1": round(self.lens[0], 4), "k2": round(self.lens[1], 4)}
+            if self.rotate:
+                d["rotate"] = self.rotate
         else:
             if self.text or not self.image:
                 d["title"] = self.text

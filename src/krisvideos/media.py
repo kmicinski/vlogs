@@ -519,7 +519,8 @@ def ingest_recording(p: Project, blob: Path, kind: str, stamp: str, container: s
 KEYFRAME_STRIP_SPACING = 4.0    # seconds between filmstrip frames above which keyframe-only decoding is used
 
 
-def filmstrip(p: Project, src_rel: str, n: int = 8, start: float = 0.0, end: float | None = None, height: int = 72) -> Path:
+def filmstrip(p: Project, src_rel: str, n: int = 8, start: float = 0.0, end: float | None = None, height: int = 72,
+              rotate: int = 0) -> Path:
     """n evenly spaced frames between start and end tiled into one JPEG (from the proxy when available)."""
     import hashlib
     src = proxy_path(p, src_rel) if proxy_path(p, src_rel).exists() else p.resolve(src_rel)
@@ -527,18 +528,20 @@ def filmstrip(p: Project, src_rel: str, n: int = 8, start: float = 0.0, end: flo
     end = info.duration if end is None else min(end, info.duration)
     start = max(0.0, min(start, end))
     dur = max(0.05, end - start)
-    key = hashlib.sha1(f"v3|{src_rel}|{n}|{start:.2f}|{end:.2f}|{height}|{src.stat().st_mtime}".encode()).hexdigest()[:16]
+    key = hashlib.sha1((f"v3|{src_rel}|{n}|{start:.2f}|{end:.2f}|{height}|{src.stat().st_mtime}" + (f"|r{rotate}" if rotate else "")).encode()).hexdigest()[:16]
     out = p.cache_dir / "strips" / f"{key}.jpg"
     if out.exists():
         return out
     out.parent.mkdir(parents=True, exist_ok=True)
-    fw = int(height * info.width / max(1, info.height)) if info.width and info.height else height
+    iw, ih = (info.height, info.width) if rotate % 180 else (info.width, info.height)     # the clip's own turn (Segment.rotate)
+    fw = int(height * iw / max(1, ih)) if iw and ih else height
     fw += fw % 2
     # pick frame i at start + (i + 0.5) * dur / n. Input seeking resets timestamps to 0 at the seek
     # point, so the thresholds are measured from there, not from the start of the file.
     seek = max(0.0, start - 0.5)
     sel = "+".join(f"lt(prev_pts*TB,{start - seek + (i + 0.5) * dur / n:.3f})*gte(pts*TB,{start - seek + (i + 0.5) * dur / n:.3f})" for i in range(n))
-    vf = f"select='{sel}',scale={fw}:{height},tile={n}x1"
+    turn = {90: "transpose=1,", 180: "hflip,vflip,", 270: "transpose=2,"}.get(rotate, "")
+    vf = f"select='{sel}',{turn}scale={fw}:{height},tile={n}x1"
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{seek:.3f}", "-t", f"{dur + 1.5:.3f}",
            "-i", str(src), "-vf", vf, "-frames:v", "1", "-fps_mode", "passthrough", "-q:v", "5", str(out)]
     r = None

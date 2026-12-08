@@ -106,8 +106,40 @@ async function openProject(name) {
   } catch { }
 }
 const jobDone = (kind, t) => async () => { await refresh(); if (kind === 'preview') { seek(t, true); toast('Preview ready — the player now shows the real mix'); } else toast('Export complete'); };
+// The playhead stays on the frame it was on through any edit (a cut, a delete, a trim, a move, undo): before the
+// project is replaced, note what is under it (which segment, and where in the clip's own file); afterwards find that
+// moment again. Cut away → where the cut closed up. (Before 2026-12-08 the playhead kept its number of seconds, so
+// after deleting 10 s ahead of it, it sat 10 s further on in the vlog.)
+function playheadAnchor() {
+  if (!P || !P.timeline.length) return null;
+  const tl = P.timeline, i = tl.findIndex(s => s.placed && T >= s.placed.start - 1e-6 && T < s.placed.end - 1e-6);
+  if (i < 0) return T >= total() - 1e-6 ? { end: true } : null;
+  const s = tl[i], off = T - s.placed.start;
+  return { name: P.name, id: s.id, i, kind: s.kind, clip: s.clip, off, srcT: s.kind === 'clip' ? s.placed.src_in + off * (s.speed || 1) : null, after: tl.slice(i + 1).map(x => x.id), before: tl.slice(0, i).map(x => x.id).reverse() };
+}
+function playheadFrom(a) {
+  if (!a || !P) return T;
+  if (a.end) return total();
+  if (a.name !== P.name) return T;
+  const tl = P.timeline.filter(s => s.placed), byId = id => tl.find(s => s.id === id), same = byId(a.id);
+  if (a.kind !== 'clip') { if (same) return same.placed.start + Math.min(a.off, Math.max(0, same.placed.duration - 0.03)); }
+  else {
+    const at = s => s.placed.start + (a.srcT - s.placed.src_in) / (s.speed || 1);
+    const has = (s, eps) => s.kind === 'clip' && s.clip === a.clip && a.srcT >= s.placed.src_in - eps && a.srcT < s.placed.src_out - 1e-6 + eps;
+    // the same piece, else the nearest piece of that file showing the moment (a split-off tail has a new id)
+    const near = eps => tl.filter(s => has(s, eps)).sort((x, y) => (x.id === a.id ? -1 : y.id === a.id ? 1 : 0) || Math.abs(P.timeline.indexOf(x) - a.i) - Math.abs(P.timeline.indexOf(y) - a.i))[0];
+    const hit = near(0) || near(0.02);
+    if (hit) return clamp(at(hit), hit.placed.start, hit.placed.end);
+    if (same && same.kind === 'clip' && same.clip === a.clip) return a.srcT < same.placed.src_in ? same.placed.start : same.placed.end;   // trimmed away: the nearest edge
+  }
+  for (const id of a.after) { const n = byId(id); if (n) return n.placed.start; }     // gone: where what followed it starts now
+  for (const id of a.before) { const n = byId(id); if (n) return n.placed.end; }
+  return Math.min(T, total());
+}
 function setProject(p) {
+  const anchor = P && p && P.name === p.name ? playheadAnchor() : null;
   P = p;
+  for (const m of [ROT.sent, ROT.pending]) for (const [id, r] of m) { const s = P.timeline.find(x => x.id === id); if (s) s.rotate = r; }   // turns not saved yet
   for (const id of [...SELS]) if (!P.timeline.some(s => s.id === id) && !(P.voiceovers || []).some(v => v.id === id)) SELS.delete(id);
   if (sel && !P.timeline.some(s => s.id === sel)) sel = null;
   if (selVo && !(P.voiceovers || []).some(v => v.id === selVo)) selVo = null;
@@ -117,7 +149,9 @@ function setProject(p) {
   $('#projMeta').textContent = P.layout ? `${fmt(P.layout.total)} · ${P.layout.width}×${P.layout.height}` : '';
   $('#undoBtn').disabled = !P.can_undo; $('#redoBtn').disabled = !P.can_redo;
   lastYaml = P.yaml;
-  T = clamp(T, 0, total());
+  const nt = clamp(playheadFrom(anchor), 0, total());
+  if (Math.abs(nt - T) > 0.02 && playing) { clock.t0 = nt; clock.wall = performance.now(); }
+  T = Math.abs(nt - T) > 0.02 ? nt : clamp(T, 0, total());
   renderTimeline(); renderInspector();
   AUD.projectChanged(); VP.projectChanged();
   if (P.final && !P.final.stale) { $('#doneBar').classList.remove('hidden'); $('#doneBar .msg').textContent = `Exported ${P.final.path.split('/').pop()} · ${(P.final.size / 1e6).toFixed(1)} MB`; }
@@ -260,12 +294,12 @@ const VP = (() => {
       cv.style.right = cv.style.bottom = 'auto'; cv.style.transform = ''; cv.style.borderRadius = cs.borderRadius;
     }
     cv.style.opacity = cs.opacity; cv.style.zIndex = cs.zIndex === 'auto' ? '' : cs.zIndex;
-    const mt = cs.transform, mirrored = mt && mt !== 'none' && parseFloat(mt.slice(mt.indexOf('(') + 1)) < 0;
+    const mt = cs.transform, mirrored = !video.dataset.rot && mt && mt !== 'none' && parseFloat(mt.slice(mt.indexOf('(') + 1)) < 0;
     if (video.readyState < 2 || !video.videoWidth) return;
     const moving = !video.paused && !video.ended;
     if (!moving && !st.dirty && video.currentTime === st.lastT) return;
     st.dirty = false; st.lastT = video.currentTime;
-    const r = cv.getBoundingClientRect(); if (!r.width || !r.height) return;
+    const r = video.dataset.rot ? { width: cv.offsetWidth, height: cv.offsetHeight } : cv.getBoundingClientRect(); if (!r.width || !r.height) return;   // (a turned twin: its size before the turn)
     const dpr = Math.min(2, window.devicePixelRatio || 1), W = Math.min(1920, Math.round(r.width * dpr)), H = Math.round(W * r.height / r.width);
     if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
     gl.viewport(0, 0, W, H);
@@ -425,7 +459,7 @@ const VP = (() => {
     const pending = P.timeline.filter(s => s.kind === 'clip' && !s.missing && !s.proxy_url).length;
     $('#modeChip').textContent = !P.timeline.length ? '' : rendered ? 'Rendered preview' : pending ? `Preparing ${pending} clip${pending > 1 ? 's' : ''}…` : 'Live';
     $('#stageEmpty').classList.toggle('hidden', !!P.timeline.length);
-    $('#stageEmpty').innerHTML = 'Nothing here yet.<br><small>Use <b>+ Add</b>, or press <b>R</b> to record.</small>';
+    $('#stageEmpty').innerHTML = 'Nothing here yet.<br><small>Use <b>+ Add</b>, or press <b>⇧R</b> to record.</small>';
     fitCanvas();
     sync(T, true);
   }
@@ -472,7 +506,7 @@ const VP = (() => {
     setSrc(el, url);
     const want = (s.in || 0) + (t - s.placed.start) * (s.speed || 1);
     el.style.objectFit = s.fit === 'cover' ? 'cover' : 'contain';
-    mainBoxStyle(el, s.box);
+    mainBoxStyle(el, s.box); rotStyle(el, s);
     el.muted = !!s.mute || !playing || (s.speed || 1) > MUTE_ABOVE;
     el.volume = clamp((s.volume ?? 1) * gainFactor(s) * weight * duck, 0, 1);
     lensApply(el, lensFor(s), s.fit === 'cover' ? 'cover' : 'contain');
@@ -519,7 +553,7 @@ const VP = (() => {
   function showSource(s, srcTime) {   // trim-handle drag: show an arbitrary source frame
     const el = layerFor(s, null); const url = s.proxy_url || s.src_url; if (!url) return;
     cards.forEach(c => c.classList.add('hidden')); videos.forEach(v => v.classList.toggle('hidden', v !== el)); paintLayers(-1); paintCredits(-1); syncPip(null);
-    setSrc(el, url); el.pause(); el.muted = true; el.style.opacity = 1; el.style.objectFit = s.fit === 'cover' ? 'cover' : 'contain'; mainBoxStyle(el, s.box);
+    setSrc(el, url); el.pause(); el.muted = true; el.style.opacity = 1; el.style.objectFit = s.fit === 'cover' ? 'cover' : 'contain'; mainBoxStyle(el, s.box); rotStyle(el, s);
     try { el.currentTime = srcTime; } catch { } el.dataset.seg = '';
   }
   function pauseAll() { videos.forEach(v => v.pause()); $('#vP').pause(); AUD.pause(); }
@@ -654,9 +688,9 @@ function renderTimeline() {
       b.innerHTML = `${s.image_url ? `<img class="strip" src="${s.image_url}" draggable="false">` : ''}${xf}${w > 64 ? meta : ''}<div class="lbl">${esc(lbl)}</div>`;
       b.title = `${lbl || 'black'} · ${fmt(s.placed.duration)}`;
     } else {
-      const m = s.media || {}; const ar = m.width && m.height ? m.width / m.height : 16 / 9;
+      const m = s.media || {}; const quarter = (s.rotate || 0) % 180 !== 0; const ar0 = m.width && m.height ? m.width / m.height : 16 / 9, ar = quarter ? 1 / ar0 : ar0;
       const n = clamp(Math.ceil(w / (V1_H * ar)), 1, 80);
-      const q = `src=${encodeURIComponent(s.clip)}&start=${s.placed.src_in}&end=${s.placed.src_out}`;
+      const q = `src=${encodeURIComponent(s.clip)}&start=${s.placed.src_in}&end=${s.placed.src_out}${s.rotate ? `&rot=${s.rotate}` : ''}`;
       const strip = s.proxy_url ? `<img class="strip" src="/api/projects/${P.name}/strip?v=2&${q}&n=${n}&h=${V1_H}" draggable="false">` : (s.thumb_url ? `<img class="strip" src="${s.thumb_url}" draggable="false">` : '');
       const mks = segMarkers(s).map(mk => `<i class="mk" style="left:${tToX(mk.t) - blk.x0}px"></i>`).join('');
       b.innerHTML = `${strip}${xf}${mks}${meta}${s.caption ? `<div class="cap">${esc(s.caption)}</div>` : ''}<div class="handle l"></div><div class="handle r"></div>`;
@@ -801,7 +835,7 @@ function markClip() { const L = locate(T); if (!L) return; MK.in = L.seg.placed.
 async function cutRange() {
   const r = markRange(); if (!r) return toast('Mark the part to cut first: I at its start, O at its end');
   stop();
-  await guard(async () => { const p = await api('POST', `/api/projects/${P.name}/cut`, { start: r[0], end: r[1] }); MK.in = MK.out = null; setProject(p); seek(r[0], true); toast(`Cut out ${fmt(p.removed)} · ⌘Z undoes`); });
+  await guard(async () => { const p = await api('POST', `/api/projects/${P.name}/cut`, { start: r[0], end: r[1] }); MK.in = MK.out = null; setProject(p); seek(T, true); toast(`Cut out ${fmt(p.removed)} · ⌘Z undoes`); });
 }
 async function keepRange() {
   const r = markRange(); if (!r) return toast('Mark the part to keep first: I at its start, O at its end');
@@ -1180,6 +1214,7 @@ function renderInspector() {
       field('Caption', `<input type="text" data-k="caption" value="${esc(s.caption || '')}" placeholder="lower third for the whole clip">`) +
       `<div class="field"><label>Text overlays</label><div id="ovList"></div><button class="link" id="ovAdd" style="align-self:flex-start">+ Add overlay at playhead</button></div>` +
       field('Speed', speedControl('segSpeed', s.speed || 1) + `<span class="muted" style="font-size:11px">${(s.speed || 1) > MUTE_ABOVE ? `Faster than ${MUTE_ABOVE}×: the sound is dropped (timelapse).` : 'Drag for the usual speeds, or type any number — 60× turns a minute into a second.'}</span>`) +
+      field('Turn', `<div class="inline"><button class="pill" id="segRot" title="Turn the picture a quarter turn clockwise (R)" ${s.missing ? 'disabled' : ''}>⟳ Quarter turn</button><span class="muted" id="segRotDeg">${s.rotate || 0}°</span><span class="muted">press R</span></div>`) +
       field('Fit', `<select data-k="fit"><option value="contain" ${s.fit !== 'cover' ? 'selected' : ''}>Letterbox (show everything)</option><option value="cover" ${s.fit === 'cover' ? 'selected' : ''}>Crop to fill</option></select>`) +
       lensInspectorHtml(s) +
       pipInspectorHtml(s) +
@@ -1213,6 +1248,7 @@ function renderInspector() {
   bindSpeed('segSpeed', v => patchSeg(s.id, { speed: v }));
   if (s.kind === 'clip') { bindPipInspector(s); bindLensInspector(s); }
   if ($('#segTrim')) $('#segTrim').onclick = () => openTrimmer([s.clip], { segId: s.id });
+  if ($('#segRot')) $('#segRot').onclick = e => { e.target.blur(); rotateClips(); };
   $$('[data-mkgo]', el).forEach(b => b.onclick = () => { stop(); seek(+b.dataset.mkgo, true); });
   $$('[data-mkrm]', el).forEach(b => b.onclick = () => patchSeg(s.id, { markers: (s.markers || []).filter(m => Math.abs(m - +b.dataset.mkrm) > 1e-4) }));
   $('#segDelete').onclick = () => guard(async () => { setProject(await api('DELETE', `/api/projects/${P.name}/segments/${s.id}`)); });
@@ -1709,8 +1745,53 @@ function boxStyle(el, box, W, H, aspect, shape) {   // position an absolutely pl
   el.style.left = `${box[0] * 100}%`; el.style.top = `${box[1] * 100}%`; el.style.width = `${box[2] * 100}%`; el.style.height = `${boxH(box, W, H, aspect, shape) * 100}%`;
 }
 function mainBoxStyle(el, box, mirror = false, W = null, H = null) {   // a <video> that normally fills its container, placed in a box (or back to full)
+  if (el.dataset.rot) el.dataset.rot = '';
   if (box) { if (W == null) [W, H] = canvasWH(); boxStyle(el, box, W, H, 9 / 16); el.style.right = el.style.bottom = 'auto'; el.style.transform = `translate(-50%, -50%)${mirror ? ' scaleX(-1)' : ''}`; }
   else { el.style.left = el.style.top = el.style.width = el.style.height = el.style.right = el.style.bottom = ''; el.style.transform = mirror ? 'scaleX(-1)' : ''; }
+}
+// a clip's own turn (segment.rotate, clockwise), applied after mainBoxStyle: for a quarter turn the element takes
+// the box's sides swapped (in % of the canvas, so it survives a resize) and is turned about the box's centre, so
+// object-fit and the lens twin work on the upright picture exactly as they do in the export
+function rotStyle(el, s) {
+  const r = (((s.rotate || 0) % 360) + 360) % 360; el.dataset.rot = r || '';
+  if (!r) return;
+  if (r === 180) { el.style.transform = `${el.style.transform} rotate(180deg)`.trim(); return; }
+  const [W, H] = canvasWH(), b = s.box, bw = b ? b[2] : 1, bh = b ? boxH(b, W, H, 9 / 16) : 1;
+  el.style.left = `${(b ? b[0] : 0.5) * 100}%`; el.style.top = `${(b ? b[1] : 0.5) * 100}%`; el.style.right = el.style.bottom = 'auto';
+  el.style.width = `${bh * H / W * 100}%`; el.style.height = `${bw * W / H * 100}%`;
+  el.style.transform = `translate(-50%, -50%) rotate(${r}deg)`;
+}
+// R: turn the selected clip(s) — or the clip under the playhead — a quarter turn. The picture turns at once (the
+// player just re-styles the <video>); the save runs behind, one request at a time, each carrying the latest
+// angles, so R can be pressed as fast as you like and nothing waits on the server.
+const ROT = { pending: new Map(), sent: new Map(), busy: false };
+function rotateClips(dir = 1) {
+  if (!P) return;
+  let segs = P.timeline.filter(s => SELS.has(s.id) && s.kind === 'clip');
+  if (!segs.length) { const u = P.timeline.find(s => s.kind === 'clip' && s.placed && T >= s.placed.start - 1e-6 && T < s.placed.end); if (u) segs = [u]; }
+  segs = segs.filter(s => !s.missing);
+  if (!segs.length) { toast('Select a clip to turn it (R) — ⇧R records'); return; }
+  for (const s of segs) { s.rotate = ((s.rotate || 0) + 90 * dir + 360) % 360; ROT.pending.set(s.id, s.rotate); }
+  const lab = $('#segRotDeg'), cur = seg(); if (lab && cur) lab.textContent = `${cur.rotate || 0}°`;
+  if (P.preview) P.preview.stale = true;      // a rendered preview no longer shows this: back to the live player
+  VP.projectChanged();
+  toast(segs.length > 1 ? `${segs.length} clips turned` : `Turned to ${segs[0].rotate}°`);
+  rotFlush();
+}
+async function rotFlush() {
+  if (ROT.busy) return;
+  ROT.busy = true;
+  try {
+    while (ROT.pending.size) {
+      const name = P.name, patches = {};
+      for (const [id, r] of ROT.pending) { patches[id] = { rotate: r }; ROT.sent.set(id, r); }
+      ROT.pending.clear();
+      const p = await api('POST', `/api/projects/${name}/segments/patch`, { patches });      // one undo step
+      ROT.sent.clear();
+      if (p && P && P.name === name) setProject(p);        // (setProject keeps any turn made meanwhile)
+    }
+  } catch (e) { ROT.pending.clear(); ROT.sent.clear(); toast(e.message, true); console.error(e); refresh(); }
+  finally { ROT.busy = false; }
 }
 function imgHeightFrac(L, w) {   // the picture's height as a fraction of the frame height, at width fraction w
   const fw = (P.layout && P.layout.width) || 1920, fh = (P.layout && P.layout.height) || 1080;
@@ -2364,7 +2445,7 @@ async function newProjectSheet() {
 }
 $('#helpBtn').onclick = showHelp;
 function showHelp() {
-  const rows = [['space', 'play / pause'], ['I / O', 'mark in / out at the playhead'], ['X', 'mark the whole clip under the playhead'], ['⌫', 'cut out the marked part (no marks: delete the selected segment)'], ['K', 'keep only the marked part of the clip(s)'], ['S', 'split at the playhead (also C, ⌘K)'], ['Q / W', 'trim the clip\'s start / end to the playhead'], ['T', 'cut to a title card here'], ['← →', 'step one frame (⇧ for a second)'], ['↑ ↓', 'select previous / next segment (⇧ extends the selection)'], ['⇧-click / ⌘-click', 'select a range of clips / add or take out one (groups come along)'], ['⌘A', 'select every clip'], ['⌘G / ⇧⌘G', 'group the selected clips so they select and move together / ungroup'], ['⌘J', 'merge the selected pieces of a clip back into one seamless clip'], ['⌘L', 'unlink a clip\'s sound from its picture (it gets its own block on A2) / link it back'], ['[ ]', 'move the selected segment(s)'], ['R', 'record (Space during a recording drops a marker)'], ['M', 'add / remove a marker at the playhead'], [', .', 'jump to the previous / next marker'], ['⌘V', 'paste a picture over the video at the playhead'], ['⌘Z / ⇧⌘Z', 'undo / redo'], ['⌘+ ⌘− ⌘0', 'zoom the timeline / fit'], ['esc', 'clear the marks / deselect / close'], ['F', 'fullscreen player'], ['⌘⏎', 'render preview'], ['⇧⌘⏎', 'export'], ['⌘N', 'new vlog']];
+  const rows = [['space', 'play / pause'], ['I / O', 'mark in / out at the playhead'], ['X', 'mark the whole clip under the playhead'], ['⌫', 'cut out the marked part (no marks: delete the selected segment)'], ['K', 'keep only the marked part of the clip(s)'], ['S', 'split at the playhead (also C, ⌘K)'], ['Q / W', 'trim the clip\'s start / end to the playhead'], ['T', 'cut to a title card here'], ['← →', 'step one frame (⇧ for a second)'], ['↑ ↓', 'select previous / next segment (⇧ extends the selection)'], ['⇧-click / ⌘-click', 'select a range of clips / add or take out one (groups come along)'], ['⌘A', 'select every clip'], ['⌘G / ⇧⌘G', 'group the selected clips so they select and move together / ungroup'], ['⌘J', 'merge the selected pieces of a clip back into one seamless clip'], ['⌘L', 'unlink a clip\'s sound from its picture (it gets its own block on A2) / link it back'], ['[ ]', 'move the selected segment(s)'], ['R', 'turn the selected clip(s), or the clip under the playhead, a quarter turn — press again to keep turning'], ['⇧R', 'record (Space during a recording drops a marker)'], ['M', 'add / remove a marker at the playhead'], [', .', 'jump to the previous / next marker'], ['⌘V', 'paste a picture over the video at the playhead'], ['⌘Z / ⇧⌘Z', 'undo / redo'], ['⌘+ ⌘− ⌘0', 'zoom the timeline / fit'], ['esc', 'clear the marks / deselect / close'], ['F', 'fullscreen player'], ['⌘⏎', 'render preview'], ['⇧⌘⏎', 'export'], ['⌘N', 'new vlog']];
   sheet(`<h2>Keyboard</h2><div class="kbd-grid">${rows.map(([k, d]) => `<kbd>${k}</kbd><span>${d}</span>`).join('')}</div><p class="muted" style="margin-top:14px">Click the ruler to jump there (the faint red line shows where a click lands); drag the red playhead, or drag on the ruler while paused, to scrub — while playing, the playhead only moves when you let go. Shift-drag the ruler to mark a range and drag its edges to adjust it. Double-click a clip to re-trim it against the whole source. Pictures over the video sit on the pink lane above the clips: drag them to move, drag their ends to change how long they show, and drag them on the video to place them (corners resize). Drag the blue handles on a selected clip to trim, drag blocks to reorder. Music lives on the orange lane, anchored to the clips: splitting a clip keeps the song playing over both halves; select the music and use <b>✂ Split at playhead</b> to make pieces you can fade or delete on their own. <b>Log / Linear</b> switches how wide clips are drawn; ⌘-scroll zooms.</p><div class="foot"><button class="pill" data-close>Close</button></div>`);
 }
 
@@ -2732,7 +2813,7 @@ document.addEventListener('keydown', e => {
     case 'q': ctxActions.trimStart(); break;
     case 'w': ctxActions.trimEnd(); break;
     case 't': ctxActions.title(); break;
-    case 'r': openRecorder('clip'); break;
+    case 'r': if (e.shiftKey) openRecorder('clip'); else rotateClips(); break;
     case 'f': { const c = $('#canvas'); document.fullscreenElement ? document.exitFullscreen() : c.requestFullscreen && c.requestFullscreen(); break; }
     case '?': showHelp(); break;
     case 'Backspace': case 'Delete': e.preventDefault(); if (markRange()) cutRange(); else if (SELS.size > 1) removeSel(); else if (s) $('#segDelete').click(); else if (selImg) deleteImage(selImg); else if (selVo) $('#voDel').click(); else if (selSting) $('#stDel').click(); break;
