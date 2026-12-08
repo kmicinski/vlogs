@@ -1317,7 +1317,7 @@ function pipInspectorHtml(s) {
 function bindPipInspector(s) {
   const lay = pipLayoutOf(s), anchor = pipAnchorOf(s);
   if ($('#pipAdd')) $('#pipAdd').onclick = () => guard(async () => { const r = await api('POST', '/api/pick', { kind: 'files' }); if (r.paths[0]) { await patchSeg(s.id, { pip: { clip: r.paths[0] }, pip_layout: 'full' }); toast('Video added over the clip — pick “Small inset” to put it in a frame instead'); } });
-  if ($('#pipLib')) $('#pipLib').onclick = () => { seek(s.placed.start, true); lsSet('kv.trWhere', 'over'); openLibrary('clips'); };
+  if ($('#pipLib')) $('#pipLib').onclick = () => { seek(s.placed.start, true); openLibrary('clips'); trWhereOnce = 'over'; };
   if ($('#pipVol')) $('#pipVol').onchange = e => patchSeg(s.id, { pip: { volume: +e.target.value } });
   bindSpeed('pipSpeed', v => patchSeg(s.id, { pip: { speed: v } }));
   if ($('#pipIn')) { $('#pipIn').onchange = e => patchSeg(s.id, { pip_in: e.target.value }); $('#pipIn').onkeydown = e => { if (e.key === 'Enter') e.target.blur(); }; }
@@ -1933,6 +1933,11 @@ function renderImageInspector(el, L, close) {
 // in / out / speed / decision so you can move between them freely; TR.in/out/speed/dur are the live copy
 // of the current item.
 const TR = { queue: [], items: [], i: 0, src: null, segId: null, dur: 0, in: 0, out: 0, speed: 1, playing: false, stopAt: 0, raf: 0, poll: 0, added: 0 };
+// "Over the video" / "in a frame" are never remembered: they are asked for each time (the inspector's
+// "video over this clip" button sets trWhereOnce for the next trimmer). Remembered, they made the next day's
+// import try to put every clip over a clip on a timeline that had none (2026-12-08).
+let trWhereOnce = null;
+const trOver = w => w === 'over' || w === 'frame';
 const trMulti = () => !TR.segId && TR.items.length > 1;
 const trItem = () => TR.items[TR.i];
 const trQueued = () => TR.items.filter(it => it.take);
@@ -1941,7 +1946,9 @@ function openTrimmer(srcs, { segId = null } = {}) {
   if (!srcs.length || !P) return;
   stop();
   Object.assign(TR, { queue: srcs, items: srcs.map(src => ({ src, in: 0, out: null, speed: 1, take: false, seen: false })), i: 0, segId, added: 0, src: null, dur: 0, speed: 1, playing: false });
-  const edit = !!segId, where = lsGet('kv.trWhere', 'end'), multi = !edit && srcs.length > 1;
+  const edit = !!segId, multi = !edit && srcs.length > 1, hasClip = P.timeline.some(s => s.kind === 'clip');
+  let where = trWhereOnce || (lsGet('kv.trWhere', 'end') === 'playhead' ? 'playhead' : 'end'); trWhereOnce = null;
+  if (trOver(where) && (multi || !hasClip)) where = 'end';     // a queue of new clips goes on the timeline; nothing to go over without a clip
   sheet(`<div id="trimBox">
     <div class="trhead"><h2 id="trName"></h2><span id="trCount" class="muted"></span><span class="spacer"></span><button class="iconbtn" id="trClose" title="Close (esc)">✕</button></div>
     <div id="trQueue" class="${multi ? '' : 'hidden'}"></div>
@@ -1956,7 +1963,7 @@ function openTrimmer(srcs, { segId = null } = {}) {
       <span id="trSel"></span>
       ${edit ? '' : `<span class="trspeed" title="Play the part at this speed and put it on the timeline at this speed (8× turns a minute into 7½ s)">${speedControl('trSpeed', 1)}<span id="trLen" class="muted"></span></span>`}
       <span class="spacer"></span>
-      ${edit ? '' : `<select id="trWhere" title="Where the part goes on the timeline"><option value="end" ${where === 'end' ? 'selected' : ''}>Add at the end</option><option value="playhead" ${where === 'playhead' ? 'selected' : ''}>Insert at the playhead</option><option value="over" ${where === 'over' ? 'selected' : ''}>Over the video at the playhead (its sound stays off)</option><option value="frame" ${where === 'frame' ? 'selected' : ''}>In a small frame over the clip at the playhead</option></select>`}
+      ${edit ? '' : `<select id="trWhere" title="Where the part goes on the timeline"><option value="end" ${where === 'end' ? 'selected' : ''}>Add at the end</option><option value="playhead" ${where === 'playhead' ? 'selected' : ''}>Insert at the playhead</option><option value="over" ${where === 'over' ? 'selected' : ''} ${hasClip ? '' : 'disabled'}>Over the video at the playhead (its sound stays off)</option><option value="frame" ${where === 'frame' ? 'selected' : ''} ${hasClip ? '' : 'disabled'}>In a small frame over the clip at the playhead</option></select>`}
     </div>
     <div class="foot">
       ${edit ? `<span class="muted trhint">Drag the yellow handles, or play and press I / O.</span><span class="spacer"></span><button class="pill" id="trCancel">Cancel</button><button class="pill primary" id="trApply">Update clip <kbd>⏎</kbd></button>`
@@ -1970,7 +1977,7 @@ function openTrimmer(srcs, { segId = null } = {}) {
   else {
     $('#trAdd').onclick = () => multi ? trQueue() : trAdd(false); $('#trMore').onclick = () => trAdd(true); $('#trSkip').onclick = trSkip;
     if ($('#trAddAll')) $('#trAddAll').onclick = trAddAll;
-    $('#trWhere').onchange = e => { lsSet('kv.trWhere', e.target.value); e.target.blur(); trRender(); };
+    $('#trWhere').onchange = e => { if (!trOver(e.target.value)) lsSet('kv.trWhere', e.target.value); e.target.blur(); trRender(); };
     bindSpeed('trSpeed', v => { TR.speed = Math.max(0.01, v); trSave(); trRate(); trRender(); });
   }
   $('#trVideo').onclick = () => TR.playing ? trPause() : trPlay();
@@ -2064,7 +2071,7 @@ function trRender() {
   $('#trSel').innerHTML = !TR.dur ? '' : whole ? `<span class="muted">whole clip · ${fmt(TR.dur)}</span>` : `<b>${fmt(TR.out - TR.in)}</b> <span class="muted">· ${fmt(TR.in)} → ${fmt(TR.out)}</span>`;
   const len = $('#trLen'); if (len) len.textContent = TR.dur && (TR.speed || 1) !== 1 ? `→ ${fmt((TR.out - TR.in) / TR.speed)} on the timeline${TR.speed > MUTE_ABOVE ? ', silent' : ''}` : '';
   const hint = $('#trHint'), n = trQueued().length, it = trItem();
-  if (hint) hint.textContent = TR.added ? `${TR.added} part${TR.added > 1 ? 's' : ''} added` : trMulti() ? (n ? `${n} queued · they go on the timeline together when you queue or skip the last clip` : 'Pick the part and speed of each clip, Enter to queue it, N to leave it out · click a clip above to go back to it') : '';
+  if (hint) hint.textContent = TR.added ? `${TR.added} part${TR.added > 1 ? 's' : ''} added` : trMulti() ? (n ? `${n} queued · they go ${trOver($('#trWhere') && $('#trWhere').value) ? 'over the video from the playhead, one after another,' : 'on the timeline together'} when you queue or skip the last clip` : 'Pick the part and speed of each clip, Enter to queue it, N to leave it out · click a clip above to go back to it') : '';
   const qb = $('#trAdd'); if (qb && trMulti()) qb.innerHTML = it && it.take ? 'Queued ✓ · next <kbd>⏎</kbd>' : 'Queue <kbd>⏎</kbd>';
   const all = $('#trAddAll'); if (all) { all.classList.toggle('hidden', !n); all.textContent = `Add ${n} queued`; }
 }
@@ -2147,7 +2154,14 @@ async function trAddAll() {
   await guard(async () => {
     let p;
     if (where === 'frame' || where === 'over') {       // placed one by one, each after the last (each splits the clip under the playhead)
-      for (const it of items) { p = await api('POST', `/api/projects/${P.name}/segments`, { kind: 'pip', at_time: T, in: it.in, out: it.out == null ? it.dur : it.out, speed: it.speed || 1, src: it.src, layout: where === 'over' ? 'full' : 'corner:' + lsGet('kv.recPos', 'br') }); const ns = p.timeline.find(x => x.id === p.new_id); if (ns) T = ns.placed.end; }
+      let placed = 0;
+      try {
+        for (const it of items) { p = await api('POST', `/api/projects/${P.name}/segments`, { kind: 'pip', at_time: T, in: it.in, out: it.out == null ? it.dur : it.out, speed: it.speed || 1, src: it.src, layout: where === 'over' ? 'full' : 'corner:' + lsGet('kv.recPos', 'br') }); it.take = false; placed++; const ns = p.timeline.find(x => x.id === p.new_id); if (ns) T = ns.placed.end; }
+      } catch (e) {     // ran out of clips to go over: keep what was placed, leave the rest queued for another target
+        if (p) { setProject(p); TR.added += placed; updatePlayhead(); }
+        trQueueRender(); trRender();
+        throw new Error(`${placed ? `${placed} placed, ${items.length - placed} still queued: ` : ''}there is no clip at the playhead for ${placed ? 'the rest' : 'these'} to go over — choose "Add at the end" or "Insert at the playhead" and add them again`);
+      }
     } else {
       const body = { items: items.map(trBody) }; if (where === 'playhead') body.at_time = T;
       p = await api('POST', `/api/projects/${P.name}/segments/batch`, body);
